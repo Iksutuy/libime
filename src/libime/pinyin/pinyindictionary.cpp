@@ -52,8 +52,6 @@ namespace libime {
 
 namespace {
 const float fuzzyCost = std::log10(0.5F);
-const float typoCorrectionCost =
-    fuzzyCost * PINYIN_TYPO_CORRECTION_COST_FACTOR;
 const size_t minimumLongWordLength = 3;
 const float invalidPinyinCost = -100.0F;
 const char pinyinHanziSep = '!';
@@ -288,7 +286,8 @@ size_t fuzzyFactor(PinyinFuzzyFlags flags) {
                     .unset(PinyinFuzzyFlag::TypoCorrectionDelete)
                     .unset(PinyinFuzzyFlag::TypoCorrectionInsert)
                     .unset(PinyinFuzzyFlag::TypoCorrectionSwap)
-                    .unset(PinyinFuzzyFlag::TypoCorrectionReplace);
+                    .unset(PinyinFuzzyFlag::TypoCorrectionReplace)
+                    .unset(PinyinFuzzyFlag::TypoCorrectionSubstitute);
     }
     if (flags.test(PinyinFuzzyFlag::Correction)) {
         flags = flags.unset(PinyinFuzzyFlag::Correction);
@@ -540,8 +539,9 @@ void matchWordsOnTrie(const PinyinTrie *userDict, const MatchedPinyinPath &path,
         const size_t fuzzies = pr.fuzzies_;
         const size_t typoCount = pr.typoCount_;
         const auto typoType = pr.typoType_;
-        const float extraCost = fuzzies * fuzzyCost +
-                                typoCount * typoCorrectionCost;
+        const float extraCost =
+            fuzzies * fuzzyCost +
+            typoCount * typoCorrectionCostFactor(typoType) * fuzzyCost;
         // This is an inaccuration estimation, since fuzzies may contain real
         // fuzzy pinyin. But since this value is 10, it is a good estimate.
         // After all 10 fuzzies in a word is kinda impossible.

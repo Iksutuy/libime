@@ -12,6 +12,8 @@ constexpr int PINYIN_ADVACNED_TYPO_FUZZY_FACTOR = 5;
 constexpr int PINYIN_CORRECTION_FUZZY_FACTOR = 10;
 // Multiplier of fuzzyCost for one edit-level typo correction.
 constexpr int PINYIN_TYPO_CORRECTION_COST_FACTOR = 5;
+// Non-neighbor single letter substitution is less certain, so it costs more.
+constexpr int PINYIN_TYPO_SUBSTITUTE_COST_FACTOR = 8;
 } // namespace libime
 
 #endif // _FCITX_LIBIME_PINYIN_CONSTANTS_H_

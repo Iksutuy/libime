@@ -63,6 +63,8 @@ std::string typoTypeName(PinyinTypoCorrectionType type) {
         return "swap";
     case PinyinTypoCorrectionType::NeighborReplace:
         return "replace";
+    case PinyinTypoCorrectionType::Substitute:
+        return "substitute";
     }
     return "unknown";
 }
@@ -114,6 +116,42 @@ bool hasPath(const SegmentGraph &graph,
         return true;
     });
     return found;
+}
+
+bool hasEdge(const SegmentGraph &graph, size_t from, size_t to) {
+    for (const auto &node : graph.nodes(from)) {
+        for (const auto &next : node.nexts()) {
+            if (next.index() == to) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+size_t countTypoEdges(const SegmentGraph &graph, PinyinFuzzyFlags flags) {
+    size_t count = 0;
+    for (size_t i = 0; i < graph.data().size(); ++i) {
+        for (const auto &node : graph.nodes(i)) {
+            for (const auto &next : node.nexts()) {
+                auto segment = graph.segment(node, next);
+                auto syls = PinyinEncoder::stringToSyllablesWithFuzzyFlags(
+                    segment, nullptr, flags);
+                bool isTypoEdge = false;
+                for (const auto &initial : syls) {
+                    for (const auto &final : initial.second) {
+                        if (isTypoCorrection(final.second)) {
+                            isTypoEdge = true;
+                        }
+                    }
+                }
+                if (isTypoEdge) {
+                    ++count;
+                }
+            }
+        }
+    }
+    return count;
 }
 
 int main() {
@@ -388,11 +426,16 @@ int main() {
     {
         const auto typo = PinyinFuzzyFlags{PinyinFuzzyFlag::TypoCorrection};
         checkTypo("nni", typo, {"ni:repeat", "nin:swap"});
+        checkTypo("nnni", typo, {"ni:repeat"});
         checkTypo("shag", typo, {"shang:insert"});
         checkTypo("in", typo, {"ni:swap"});
         checkTypo("shhang", typo, {"shang:repeat", "shuang:replace"});
         checkTypo("shab", typo, {"shan:replace"});
+        checkTypo("hoo", typo,
+                  {"hao:substitute", "hou:substitute", "huo:substitute"});
         checkTypo("gi", typo, {});
+        checkTypo("", typo, {});
+        checkTypo("NNI", typo, {});
 
         // Legitimate input must not produce edit-level corrections.
         checkTypo("jinn", typo, {"jin:repeat"});
@@ -406,6 +449,8 @@ int main() {
         checkTypo("nni", PinyinFuzzyFlags{PinyinFuzzyFlag::None}, {});
 
         check("aishangnni", typo, {"ai", "shang", "nni"});
+        check("aishangnnni", typo, {"ai", "shang", "nnni"});
+        check("nihooma", typo, {"ni", "hoo", "ma"});
         check("aishagni", typo, {"ai", "shag", "ni"});
         check("aishangin", typo, {"ai", "shang", "in"});
         check("shab", typo, {"shab"});
@@ -426,6 +471,33 @@ int main() {
         auto jinniGraph = PinyinEncoder::parseUserPinyin("jinni", typo);
         FCITX_ASSERT(!hasPath(jinniGraph, {"jinn", "i"}))
             << "jinni must not be typo-corrected";
+
+        auto emptyGraph = PinyinEncoder::parseUserPinyin("", typo);
+        FCITX_ASSERT(emptyGraph.checkGraph());
+        auto upperGraph =
+            PinyinEncoder::parseUserPinyin("AISHANGNNI", typo);
+        FCITX_ASSERT(upperGraph.checkGraph());
+
+        // Length limit: input length 64 still gets a typo edge, 65 does not.
+        const std::string atLimit = "nni" + std::string(61, 'a');
+        const std::string overLimit = "nni" + std::string(62, 'a');
+        auto atLimitGraph = PinyinEncoder::parseUserPinyin(atLimit, typo);
+        auto overLimitGraph = PinyinEncoder::parseUserPinyin(overLimit, typo);
+        FCITX_ASSERT(atLimitGraph.checkGraph());
+        FCITX_ASSERT(overLimitGraph.checkGraph());
+        FCITX_ASSERT(hasEdge(atLimitGraph, 0, 3));
+        FCITX_ASSERT(!hasEdge(overLimitGraph, 0, 3));
+
+        // Edge limit: "hon" repeated 21 times would create more than 32
+        // typo edges, but the parser must stop at exactly 32.
+        std::string maxEdgeInput;
+        for (int i = 0; i < 21; ++i) {
+            maxEdgeInput += "hon";
+        }
+        auto maxEdgeGraph = PinyinEncoder::parseUserPinyin(maxEdgeInput, typo);
+        FCITX_ASSERT(maxEdgeGraph.checkGraph());
+        FCITX_ASSERT(countTypoEdges(maxEdgeGraph, typo) == 32)
+            << countTypoEdges(maxEdgeGraph, typo);
     }
 
     return 0;

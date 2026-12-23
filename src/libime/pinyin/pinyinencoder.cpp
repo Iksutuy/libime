@@ -28,6 +28,7 @@
 #include <fcitx-utils/log.h>
 #include <fcitx-utils/stringutils.h>
 #include "libime/core/segmentgraph.h"
+#include "constants.h"
 #include "pinyincorrectionprofile.h"
 #include "pinyindata.h"
 #include "pinyindata_p.h"
@@ -79,6 +80,9 @@ operator<<(fcitx::LogMessageBuilder &log, PinyinTypoCorrectionType type) {
     case PinyinTypoCorrectionType::NeighborReplace:
         log << "neighbor-replace";
         break;
+    case PinyinTypoCorrectionType::Substitute:
+        log << "substitute";
+        break;
     }
     return log;
 }
@@ -89,7 +93,8 @@ bool isTypoCorrection(PinyinFuzzyFlags flags) {
         PinyinFuzzyFlag::TypoCorrectionDelete,
         PinyinFuzzyFlag::TypoCorrectionInsert,
         PinyinFuzzyFlag::TypoCorrectionSwap,
-        PinyinFuzzyFlag::TypoCorrectionReplace});
+        PinyinFuzzyFlag::TypoCorrectionReplace,
+        PinyinFuzzyFlag::TypoCorrectionSubstitute});
 }
 
 PinyinTypoCorrectionType typoCorrectionType(PinyinFuzzyFlags flags) {
@@ -104,6 +109,9 @@ PinyinTypoCorrectionType typoCorrectionType(PinyinFuzzyFlags flags) {
     }
     if (flags.test(PinyinFuzzyFlag::TypoCorrectionReplace)) {
         return PinyinTypoCorrectionType::NeighborReplace;
+    }
+    if (flags.test(PinyinFuzzyFlag::TypoCorrectionSubstitute)) {
+        return PinyinTypoCorrectionType::Substitute;
     }
     return PinyinTypoCorrectionType::None;
 }
@@ -122,10 +130,24 @@ PinyinFuzzyFlags typoCorrectionFlags(PinyinTypoCorrectionType type) {
     case PinyinTypoCorrectionType::NeighborReplace:
         return PinyinFuzzyFlags{PinyinFuzzyFlag::TypoCorrection,
                                 PinyinFuzzyFlag::TypoCorrectionReplace};
+    case PinyinTypoCorrectionType::Substitute:
+        return PinyinFuzzyFlags{PinyinFuzzyFlag::TypoCorrection,
+                                PinyinFuzzyFlag::TypoCorrectionSubstitute};
     case PinyinTypoCorrectionType::None:
         break;
     }
     return PinyinFuzzyFlag::TypoCorrection;
+}
+
+int typoCorrectionCostFactor(PinyinTypoCorrectionType type) {
+    switch (type) {
+    case PinyinTypoCorrectionType::None:
+        return 0;
+    case PinyinTypoCorrectionType::Substitute:
+        return PINYIN_TYPO_SUBSTITUTE_COST_FACTOR;
+    default:
+        return PINYIN_TYPO_CORRECTION_COST_FACTOR;
+    }
 }
 
 template <typename L, typename R>
@@ -308,7 +330,8 @@ PinyinFuzzyFlags withoutTypoCorrectionFlags(PinyinFuzzyFlags flags) {
         .unset(PinyinFuzzyFlag::TypoCorrectionDelete)
         .unset(PinyinFuzzyFlag::TypoCorrectionInsert)
         .unset(PinyinFuzzyFlag::TypoCorrectionSwap)
-        .unset(PinyinFuzzyFlag::TypoCorrectionReplace);
+        .unset(PinyinFuzzyFlag::TypoCorrectionReplace)
+        .unset(PinyinFuzzyFlag::TypoCorrectionSubstitute);
 }
 
 
@@ -411,27 +434,37 @@ generateTypoCorrections(std::string_view raw, PinyinFuzzyFlags flags,
         result.push_back({std::string(fixed), type});
     };
 
-    // Delete an accidentally doubled letter.
+    // Collapse an accidentally repeated letter run (e.g. nni -> ni and
+    // nnni -> ni) as a single edit.
     if (raw.size() >= 3) {
-        for (size_t i = 1; i < raw.size(); ++i) {
-            if (raw[i] != raw[i - 1]) {
-                continue;
+        for (size_t start = 0; start < raw.size();) {
+            size_t end = start + 1;
+            while (end < raw.size() && raw[end] == raw[start]) {
+                ++end;
             }
-            // A leading duplicated letter is only treated as a typo when the
-            // letter itself can be a complete pinyin syllable. This avoids
-            // "correcting" sequences like "llo" in "hello" into "lo".
-            if (i == 1 &&
-                !isCompletePinyinEntry(raw.substr(0, 1), baseFlags, map)) {
-                continue;
-            }
-            size_t len = 0;
-            for (size_t j = 0; j < raw.size(); ++j) {
-                if (j != i) {
+            if (end - start >= 2) {
+                // A leading repeated letter is only treated as a typo when
+                // the letter itself can be a complete pinyin syllable. This
+                // avoids "correcting" sequences like "llo" in "hello".
+                if (start == 0 &&
+                    !isCompletePinyinEntry(raw.substr(0, 1), baseFlags, map)) {
+                    start = end;
+                    continue;
+                }
+                size_t len = 0;
+                for (size_t j = 0; j < raw.size(); ++j) {
+                    if (j >= start && j < end) {
+                        if (j == start) {
+                            buf[len++] = raw[j];
+                        }
+                        continue;
+                    }
                     buf[len++] = raw[j];
                 }
+                tryFixed(std::string_view(buf, len),
+                         PinyinTypoCorrectionType::RepeatDelete);
             }
-            std::string_view fixed(buf, len);
-            tryFixed(fixed, PinyinTypoCorrectionType::RepeatDelete);
+            start = end;
         }
     }
 
@@ -494,6 +527,29 @@ generateTypoCorrections(std::string_view raw, PinyinFuzzyFlags flags,
         }
     }
 
+    // Non-neighbor single letter substitution with a higher cost. Restrict
+    // it to vowel-to-vowel changes to keep precision high (e.g. hoo -> hao
+    // for "nihooma"), while consonant typos are covered by neighbor keys.
+    if (raw.size() >= 3 && raw.size() <= maxPinyinLength) {
+        auto isVowel = [](char c) {
+            return c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u';
+        };
+        for (size_t i = 0; i < raw.size(); ++i) {
+            if (!isVowel(raw[i])) {
+                continue;
+            }
+            for (char c : {'a', 'e', 'i', 'o', 'u'}) {
+                if (c == raw[i]) {
+                    continue;
+                }
+                std::copy(raw.begin(), raw.end(), buf);
+                buf[i] = c;
+                tryFixed(std::string_view(buf, raw.size()),
+                         PinyinTypoCorrectionType::Substitute);
+            }
+        }
+    }
+
     return result;
 }
 
@@ -540,7 +596,7 @@ PinyinEncoder::parseUserPinyin(std::string userPinyin,
     };
     const auto typoStart = std::chrono::steady_clock::now();
     size_t typoEdgeCount = 0;
-    std::array<size_t, 5> typoTypeCounts{};
+    std::array<size_t, 6> typoTypeCounts{};
     std::priority_queue<size_t, std::vector<size_t>, std::greater<>> q;
     q.push(0);
     while (!q.empty()) {
@@ -682,6 +738,7 @@ PinyinEncoder::parseUserPinyin(std::string userPinyin,
         }
 
         if (!typoCorrectionEnabled ||
+            typoEdgeCount >= maxTypoCorrectionEdges ||
             (top < exactCovered.size() && exactCovered[top])) {
             continue;
         }
@@ -717,7 +774,7 @@ PinyinEncoder::parseUserPinyin(std::string userPinyin,
             if (!isExactlyParseable(
                     std::string_view(pinyin.data() + typoTo,
                                      pinyin.size() - typoTo),
-                    strictFlags, pinyinMap)) {
+                    baseFlags, pinyinMap)) {
                 continue;
             }
             // A trailing repeated letter in the middle of the input may be
@@ -733,14 +790,23 @@ PinyinEncoder::parseUserPinyin(std::string userPinyin,
                 })) {
                 continue;
             }
+            // Two letter swaps are too ambiguous in the middle of input
+            // (e.g. "om" in "nihooma"); keep them only at the input end.
+            if (typoTo < pinyin.size() && raw.size() == 2 &&
+                std::ranges::all_of(corrections, [](const auto &correction) {
+                    return correction.type ==
+                           PinyinTypoCorrectionType::AdjacentSwap;
+                })) {
+                continue;
+            }
             result.addNext(top, typoTo);
             if (typoTo < pinyin.size()) {
                 q.push(typoTo);
             }
             ++typoEdgeCount;
-            for (const auto &correction : corrections) {
-                ++typoTypeCounts[static_cast<size_t>(correction.type)];
-            }
+            // Count each edge once by its primary (lowest-cost) edit type so
+            // the type counters always add up to the number of edges.
+            ++typoTypeCounts[static_cast<size_t>(corrections.front().type)];
             if (typoEdgeCount >= maxTypoCorrectionEdges) {
                 FCITX_DEBUG()
                     << "Pinyin typo correction edge limit reached: limit="
@@ -767,6 +833,7 @@ PinyinEncoder::parseUserPinyin(std::string userPinyin,
                          << " missingInsert=" << typoTypeCounts[2]
                          << " adjacentSwap=" << typoTypeCounts[3]
                          << " neighborReplace=" << typoTypeCounts[4]
+                         << " substitute=" << typoTypeCounts[5]
                          << " elapsedUs=" << elapsedUs;
         }
     }

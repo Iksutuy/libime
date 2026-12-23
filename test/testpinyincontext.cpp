@@ -59,6 +59,22 @@ bool hasTypoCorrection(const SentenceResult &candidate) {
         });
 }
 
+bool hasTypoCorrectionType(const SentenceResult &candidate,
+                           PinyinTypoCorrectionType type) {
+    return std::ranges::any_of(
+        candidate.sentence(), [type](const LatticeNode *node) {
+            return node->as<PinyinLatticeNode>().typoCorrectionType() == type;
+        });
+}
+
+size_t typoCorrectionNodeCount(const SentenceResult &candidate) {
+    return static_cast<size_t>(std::ranges::count_if(
+        candidate.sentence(), [](const LatticeNode *node) {
+            return node->as<PinyinLatticeNode>().typoCorrectionType() !=
+                   PinyinTypoCorrectionType::None;
+        }));
+}
+
 } // namespace
 
 int main() {
@@ -423,6 +439,91 @@ int main() {
         FCITX_ASSERT(typoCtx.candidates().front().toString() == "我爱你")
             << typoCtx.candidates().front().toString();
         FCITX_ASSERT(hasTypoCorrection(typoCtx.candidates().front()));
+
+        // Repeated runs of the same letter collapse to one edit.
+        typoCtx.clear();
+        typoCtx.type("aishangni");
+        FCITX_ASSERT(!typoCtx.candidates().empty());
+        const float aishangniScore = typoCtx.candidates().front().score();
+        typoCtx.clear();
+        typoCtx.type("aishangnnni");
+        FCITX_ASSERT(!typoCtx.candidates().empty());
+        FCITX_ASSERT(typoCtx.candidates().front().toString() == "爱上你")
+            << typoCtx.candidates().front().toString();
+        FCITX_ASSERT(hasTypoCorrectionType(
+            typoCtx.candidates().front(),
+            PinyinTypoCorrectionType::RepeatDelete));
+        FCITX_ASSERT(std::abs((aishangniScore -
+                               typoCtx.candidates().front().score()) -
+                              (-expectedCost)) < 0.01F);
+
+        // Non-neighbor vowel substitution has a higher cost.
+        typoCtx.clear();
+        typoCtx.type("nihaoma");
+        FCITX_ASSERT(!typoCtx.candidates().empty());
+        const float nihaomaScore = typoCtx.candidates().front().score();
+        typoCtx.clear();
+        typoCtx.type("nihooma");
+        FCITX_ASSERT(!typoCtx.candidates().empty());
+        FCITX_ASSERT(typoCtx.candidates().front().toString() == "你好吗")
+            << typoCtx.candidates().front().toString();
+        FCITX_ASSERT(hasTypoCorrectionType(typoCtx.candidates().front(),
+                                           PinyinTypoCorrectionType::Substitute));
+        const float expectedSubstituteCost =
+            PINYIN_TYPO_SUBSTITUTE_COST_FACTOR * std::log10(0.5F);
+        FCITX_ASSERT(std::abs((nihaomaScore -
+                               typoCtx.candidates().front().score()) -
+                              (-expectedSubstituteCost)) < 0.01F)
+            << nihaomaScore << " " << typoCtx.candidates().front().score();
+
+        // At most one edit per path even when multiple typo segments exist.
+        typoCtx.clear();
+        typoCtx.type("nnihaonni");
+        FCITX_ASSERT(!typoCtx.candidates().empty());
+        for (const auto &candidate : typoCtx.candidates()) {
+            FCITX_ASSERT(typoCorrectionNodeCount(candidate) <= 1)
+                << candidate.toString();
+        }
+
+        // INFO logs are observable and report the correct edit types.
+        {
+            std::ostringstream logBuffer;
+            fcitx::Log::setLogStream(logBuffer);
+            typoCtx.clear();
+            typoCtx.type("aishangnni");
+            fcitx::Log::setLogStream(std::cerr);
+            const auto logs = logBuffer.str();
+            FCITX_ASSERT(logs.find("Pinyin typo correction parsed") !=
+                         std::string::npos)
+                << logs;
+            FCITX_ASSERT(logs.find("repeatDelete=1") != std::string::npos)
+                << logs;
+            FCITX_ASSERT(logs.find("adjacentSwap=0") != std::string::npos)
+                << logs;
+            FCITX_ASSERT(logs.find("substitute=0") != std::string::npos)
+                << logs;
+            FCITX_ASSERT(logs.find("Pinyin typo correction candidates=1/") !=
+                         std::string::npos)
+                << logs;
+        }
+        {
+            std::ostringstream logBuffer;
+            fcitx::Log::setLogStream(logBuffer);
+            typoCtx.clear();
+            typoCtx.type("nihooma");
+            fcitx::Log::setLogStream(std::cerr);
+            const auto logs = logBuffer.str();
+            FCITX_ASSERT(logs.find("Pinyin typo correction parsed") !=
+                         std::string::npos)
+                << logs;
+            FCITX_ASSERT(logs.find("substitute=1") != std::string::npos)
+                << logs;
+            FCITX_ASSERT(logs.find("substituteCost=") != std::string::npos)
+                << logs;
+            FCITX_ASSERT(logs.find("Pinyin typo correction candidates=") !=
+                         std::string::npos)
+                << logs;
+        }
 
         const std::vector<std::pair<std::string, std::string>> exactFirst = {
             {"jinni", "金妮"}, {"fannao", "烦恼"}, {"nhao", "你好"},

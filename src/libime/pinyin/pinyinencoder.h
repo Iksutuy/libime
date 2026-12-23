@@ -86,6 +86,7 @@ enum class PinyinFuzzyFlag {
     TypoCorrectionInsert = 1 << 24,
     TypoCorrectionSwap = 1 << 25,
     TypoCorrectionReplace = 1 << 26,
+    TypoCorrectionSubstitute = 1 << 27,
 };
 
 using PinyinFuzzyFlags = fcitx::Flags<PinyinFuzzyFlag>;
@@ -99,6 +100,7 @@ enum class PinyinTypoCorrectionType {
     MissingInsert,
     AdjacentSwap,
     NeighborReplace,
+    Substitute,
 };
 
 LIBIMEPINYIN_EXPORT fcitx::LogMessageBuilder &
@@ -125,6 +127,12 @@ LIBIMEPINYIN_EXPORT PinyinFuzzyFlags
 typoCorrectionFlags(PinyinTypoCorrectionType type);
 
 /**
+ * Return the fuzzyCost multiplier for the given edit type.
+ */
+LIBIMEPINYIN_EXPORT int
+typoCorrectionCostFactor(PinyinTypoCorrectionType type);
+
+/**
  * Return flags that only accept plain pinyin, without typo/ambiguity-prone
  * correction bits. Used to decide whether a syllable is already valid.
  */
@@ -134,9 +142,11 @@ inline PinyinFuzzyFlags pinyinStrictTypoBaseFlags(PinyinFuzzyFlags flags) {
         .unset(PinyinFuzzyFlag::TypoCorrectionInsert)
         .unset(PinyinFuzzyFlag::TypoCorrectionSwap)
         .unset(PinyinFuzzyFlag::TypoCorrectionReplace)
+        .unset(PinyinFuzzyFlag::TypoCorrectionSubstitute)
         .unset(PinyinFuzzyFlag::AdvancedTypo)
         .unset(PinyinFuzzyFlag::Correction)
-        .unset(PinyinFuzzyFlag::CommonTypo);
+        .unset(PinyinFuzzyFlag::CommonTypo)
+        .unset(PinyinFuzzyFlag::PartialFinal);
 }
 
 enum class PinyinInitial : char {
