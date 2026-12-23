@@ -388,6 +388,77 @@ int main() {
         FCITX_ASSERT(ime.model()->history().containsBigram("他", "爱"));
     }
 
+    {
+        c.clear();
+        c.clearContextWords();
+        auto checkPartialScores = [&ime](const PinyinContext &context) {
+            const auto penalty =
+                ime.model()->unknownPenalty() / PINYIN_DISTANCE_PENALTY_FACTOR;
+            size_t checkedPartial = 0;
+            for (const auto &candidate : context.candidates()) {
+                if (candidate.sentence().empty()) {
+                    continue;
+                }
+                const auto *endpoint = candidate.sentence().back()->to();
+                if (endpoint->index() == context.size()) {
+                    continue;
+                }
+                size_t distance = 0;
+                while (!endpoint->nexts().empty()) {
+                    endpoint = &endpoint->nexts().front();
+                    ++distance;
+                }
+                const auto expected = candidate.sentence().back()->score() +
+                                      static_cast<float>(distance) * penalty;
+                FCITX_ASSERT(std::abs(candidate.score() - expected) < 0.0001F);
+                ++checkedPartial;
+            }
+            FCITX_ASSERT(checkedPartial > 0);
+        };
+
+        c.type("xianshi");
+        checkPartialScores(c);
+        c.type("hao");
+        checkPartialScores(c);
+        for (int i = 0; i < 6; ++i) {
+            c.backspace();
+        }
+        checkPartialScores(c);
+    }
+
+    {
+        c.clear();
+        c.clearContextWords();
+        c.type("xianshihao");
+        // Move cursor to the end of "xianshi" (index 7), truncating multi-word
+        // candidates that span past the cursor.
+        c.setCursor(7);
+        checkCandidatesToCursorSet(c);
+        for (const auto &candidate : c.candidatesToCursor()) {
+            FCITX_ASSERT(!candidate.sentence().empty());
+            FCITX_ASSERT(candidate.sentence().back()->to()->index() <= 7);
+        }
+        bool checkedTruncatedPrefix = false;
+        for (const auto &candidate : c.candidates()) {
+            const auto &sentence = candidate.sentence();
+            if (sentence.size() <= 1 || sentence.back()->to()->index() <= 7) {
+                continue;
+            }
+            auto prefix = sentence;
+            while (!prefix.empty() && prefix.back()->to()->index() > 7) {
+                prefix.pop_back();
+            }
+            if (!prefix.empty()) {
+                std::string text;
+                for (const auto *node : prefix) {
+                    text += node->word();
+                }
+                FCITX_ASSERT(c.candidatesToCursorSet().count(text) > 0) << text;
+                checkedTruncatedPrefix = true;
+            }
+        }
+        FCITX_ASSERT(checkedTruncatedPrefix);
+    }
 
     {
         // Edit-level typo correction must be opt-in and must keep exact

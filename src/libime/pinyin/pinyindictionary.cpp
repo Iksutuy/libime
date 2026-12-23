@@ -19,7 +19,6 @@
 #include <memory>
 #include <optional>
 #include <ostream>
-#include <queue>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -59,116 +58,15 @@ const char pinyinHanziSep = '!';
 constexpr uint32_t pinyinBinaryFormatMagic = 0x000fc613;
 constexpr uint32_t pinyinBinaryFormatVersion = 0x2;
 
-struct PinyinSegmentGraphPathHasher {
-    PinyinSegmentGraphPathHasher(const SegmentGraph &graph) : graph_(graph) {}
-
-    // Generate a "|" separated raw pinyin string from given path, skip all
-    // separator.
-    std::string pathToPinyins(const SegmentGraphPath &path) const {
-        std::string result;
-        result.reserve(path.size() + path.back()->index() -
-                       path.front()->index() + 1);
-        const auto &data = graph_.data();
-        auto iter = path.begin();
-        while (iter + 1 < path.end()) {
-            auto begin = (*iter)->index();
-            auto end = (*std::next(iter))->index();
-            iter++;
-            if (data[begin] == '\'') {
-                continue;
-            }
-            while (begin < end) {
-                result.push_back(data[begin]);
-                begin++;
-            }
-            result.push_back('|');
-        }
-        return result;
-    }
-
-    // Generate hash for path but avoid allocate the string.
-    size_t operator()(const SegmentGraphPath &path) const {
-        if (path.size() <= 1) {
-            return 0;
-        }
-        boost::hash<char> hasher;
-
-        size_t seed = 0;
-        const auto &data = graph_.data();
-        auto iter = path.begin();
-        while (iter + 1 < path.end()) {
-            auto begin = (*iter)->index();
-            auto end = (*std::next(iter))->index();
-            iter++;
-            if (data[begin] == '\'') {
-                continue;
-            }
-            while (begin < end) {
-                boost::hash_combine(seed, hasher(data[begin]));
-                begin++;
-            }
-            boost::hash_combine(seed, hasher('|'));
-        }
-        return seed;
-    }
-
-    // Check equality of pinyin string and the path. The string s should be
-    // equal to pathToPinyins(path), but this function just try to avoid
-    // allocate a string for comparison.
-    bool operator()(const SegmentGraphPath &path, const std::string &s) const {
-        if (path.size() <= 1) {
-            return false;
-        }
-        auto is = s.begin();
-        const auto &data = graph_.data();
-        auto iter = path.begin();
-        while (iter + 1 < path.end() && is != s.end()) {
-            auto begin = (*iter)->index();
-            auto end = (*std::next(iter))->index();
-            iter++;
-            if (data[begin] == '\'') {
-                continue;
-            }
-            while (begin < end && is != s.end()) {
-                if (*is != data[begin]) {
-                    return false;
-                }
-                is++;
-                begin++;
-            }
-            if (begin != end) {
-                return false;
-            }
-
-            if (is == s.end() || *is != '|') {
-                return false;
-            }
-            is++;
-        }
-        return iter + 1 == path.end() && is == s.end();
-    }
-
-private:
-    const SegmentGraph &graph_;
-};
-
-struct SegmentGraphNodeGreater {
-    bool operator()(const SegmentGraphNode *lhs,
-                    const SegmentGraphNode *rhs) const {
-        return lhs->index() > rhs->index();
-    }
-};
-
 // Check if the prev not is a pinyin. Separator always contrains in its own
 // segment.
 const SegmentGraphNode *prevIsSeparator(const SegmentGraph &graph,
                                         const SegmentGraphNode &node) {
     if (node.prevSize() == 1) {
-        const auto range = node.prevs();
-        const auto &prev = range.front();
-        auto pinyin = graph.segment(prev, node);
+        const auto *prev = node.firstPrev();
+        auto pinyin = graph.segment(*prev, node);
         if (pinyin.starts_with("\'")) {
-            return &prev;
+            return prev;
         }
     }
     return nullptr;
@@ -401,7 +299,7 @@ public:
     PinyinMatchContext(const PinyinMatchContext &) = delete;
 
     const SegmentGraph &graph_;
-    PinyinSegmentGraphPathHasher hasher_;
+    PinyinStringHasher hasher_;
 
     const GraphMatchCallback &callback_;
     const std::unordered_set<const SegmentGraphNode *> &ignore_;
@@ -648,12 +546,14 @@ bool PinyinDictionaryPrivate::matchWordsForOnePath(
     };
 
     if (context.matchCacheMap_) {
-        auto &matchCache = (*context.matchCacheMap_)[path.trie()];
-        auto *result =
-            matchCache.find(path.path_, context.hasher_, context.hasher_);
+        auto &matchCache =
+            context.matchCacheMap_
+                ->try_emplace(path.trie(), PinyinStringHasher(context.graph_),
+                              PinyinStringEqual(context.graph_))
+                .first->second;
+        auto *result = matchCache.find(path.path_);
         if (!result) {
-            result =
-                matchCache.insert(context.hasher_.pathToPinyins(path.path_));
+            result = matchCache.insert(context.hasher_.stringFor(path.path_));
             result->clear();
 
             auto &items = *result;
@@ -756,14 +656,18 @@ void PinyinDictionaryPrivate::findMatchesBetween(
 
         // A map from trie (dict) to a lru cache.
         if (context.nodeCacheMap_) {
-            auto &nodeCache = (*context.nodeCacheMap_)[path.trie()];
-            auto *p =
-                nodeCache.find(segmentPath, context.hasher_, context.hasher_);
+            auto &nodeCache =
+                context.nodeCacheMap_
+                    ->try_emplace(path.trie(),
+                                  PinyinStringHasher(context.graph_),
+                                  PinyinStringEqual(context.graph_))
+                    .first->second;
+            auto *p = nodeCache.find(segmentPath);
             std::shared_ptr<MatchedPinyinTrieNodes> result;
             if (!p) {
                 result = std::make_shared<MatchedPinyinTrieNodes>(
                     path.trie(), path.size() + 1);
-                nodeCache.insert(context.hasher_.pathToPinyins(segmentPath),
+                nodeCache.insert(context.hasher_.stringFor(segmentPath),
                                  result);
                 result->triePositions_ =
                     traverseAlongPathOneStepBySyllables(path, syls);
@@ -841,32 +745,25 @@ void PinyinDictionary::matchPrefixImpl(
                                     static_cast<PinyinMatchState *>(helper)}
                : PinyinMatchContext{graph, callback, ignore, localMatchedPaths};
 
-    // A queue to make sure that node with smaller index will be visted first
-    // because we want to make sure every predecessor node are visited before
-    // visit the current node.
-    using SegmentGraphNodeQueue =
-        std::priority_queue<const SegmentGraphNode *,
-                            std::vector<const SegmentGraphNode *>,
-                            SegmentGraphNodeGreater>;
-    SegmentGraphNodeQueue q;
-
+    // Visit smaller indices first so that every predecessor is matched before
+    // the current node. SegmentGraph has at most one node per index and every
+    // edge strictly increases index(), so a linear reachability scan visits
+    // every reachable node once in topological order. This is per traversal:
+    // cached prefix nodes still lead to new suffixes.
+    std::vector<const SegmentGraphNode *> reachable(graph.size() + 1, nullptr);
     const auto &start = graph.start();
-    q.push(&start);
+    assert(start.index() == 0);
+    reachable[start.index()] = &start;
 
-    // The match is done with a bfs.
-    // E.g
-    // xian is
-    // start - xi - an - end
-    //       \           /
-    //        -- xian ---
-    // We start with start, then xi, then an and xian, then end.
-    while (!q.empty()) {
-        const auto *currentNode = q.top();
-        q.pop();
+    for (size_t i = 0; i <= graph.size(); ++i) {
+        const auto *currentNode = reachable[i];
+        if (!currentNode) {
+            continue;
+        }
 
-        // Push successors into the queue.
         for (const auto &node : currentNode->nexts()) {
-            q.push(&node);
+            assert(node.index() > i && node.index() <= graph.size());
+            reachable[node.index()] = &node;
         }
 
         d->matchNode(context, *currentNode);

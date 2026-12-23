@@ -973,10 +973,9 @@ std::vector<char> PinyinEncoder::encodeOneUserPinyin(std::string pinyin) {
     auto graph = parseUserPinyin(std::move(pinyin), PinyinFuzzyFlag::None);
     std::vector<char> result;
     const SegmentGraphNode *node = &graph.start();
-    const SegmentGraphNode *prev = nullptr;
-    while (node->nextSize()) {
-        prev = node;
-        node = &node->nexts().front();
+    while (const auto *next = node->firstNext()) {
+        const auto *prev = node;
+        node = next;
         auto seg = graph.segment(*prev, *node);
         if (seg.empty() || seg[0] == '\'') {
             continue;
@@ -1140,7 +1139,7 @@ void getFuzzy(FuzzyPinyinSyllables<FuzzyValue> &syls, PinyinSyllable syl,
             {PinyinInitial::F, PinyinInitial::H, PinyinFuzzyFlag::F_H},
             {PinyinInitial::L, PinyinInitial::N, PinyinFuzzyFlag::L_N},
             {PinyinInitial::L, PinyinInitial::R, PinyinFuzzyFlag::L_R},
-        };
+    };
 
     for (const auto &initialFuzzy : initialFuzzies) {
         if ((syl.initial() == std::get<0>(initialFuzzy) ||
@@ -1165,7 +1164,7 @@ void getFuzzy(FuzzyPinyinSyllables<FuzzyValue> &syls, PinyinSyllable syl,
             {PinyinFinal::U, PinyinFinal::OU, PinyinFuzzyFlag::U_OU},
             {PinyinFinal::UAN, PinyinFinal::UANG, PinyinFuzzyFlag::UAN_UANG},
             {PinyinFinal::VE, PinyinFinal::UE, PinyinFuzzyFlag::VE_UE},
-        };
+    };
 
     for (const auto &finalFuzzy : finalFuzzies) {
         if ((syl.final() == std::get<0>(finalFuzzy) ||
@@ -1193,7 +1192,7 @@ void getFuzzy(FuzzyPinyinSyllables<FuzzyValue> &syls, PinyinSyllable syl,
             {PinyinFinal::E, PinyinFinal::ER},
             {PinyinFinal::O, PinyinFinal::OU},
             {PinyinFinal::O, PinyinFinal::ONG},
-        };
+    };
     if (initials.size() == 1 &&
         std::get<0>(initials[0]) == PinyinInitial::Zero &&
         flags.test(PinyinFuzzyFlag::PartialFinal)) {
