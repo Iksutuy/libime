@@ -68,12 +68,76 @@ enum class PinyinFuzzyFlag {
      * Enable matching for lower case single pinyin as English letter.
      */
     Letter = 1 << 21,
+    /**
+     * Enable edit-level typo correction for otherwise invalid pinyin
+     * syllables: deleting a repeated letter, inserting a missing letter,
+     * swapping two adjacent letters or replacing a letter with a neighbor
+     * key on a QWERTY keyboard.
+     *
+     * At most one such edit is applied per input path.
+     */
+    TypoCorrection = 1 << 22,
+    /**
+     * Internal markers that record which edit produced a corrected syllable.
+     * They are set together with TypoCorrection; users only need to toggle
+     * TypoCorrection.
+     */
+    TypoCorrectionDelete = 1 << 23,
+    TypoCorrectionInsert = 1 << 24,
+    TypoCorrectionSwap = 1 << 25,
+    TypoCorrectionReplace = 1 << 26,
 };
 
 using PinyinFuzzyFlags = fcitx::Flags<PinyinFuzzyFlag>;
 
+/**
+ * The edit type of an edit-level typo correction.
+ */
+enum class PinyinTypoCorrectionType {
+    None,
+    RepeatDelete,
+    MissingInsert,
+    AdjacentSwap,
+    NeighborReplace,
+};
+
 LIBIMEPINYIN_EXPORT fcitx::LogMessageBuilder &
 operator<<(fcitx::LogMessageBuilder &log, PinyinFuzzyFlags fuzzy);
+
+LIBIMEPINYIN_EXPORT fcitx::LogMessageBuilder &
+operator<<(fcitx::LogMessageBuilder &log, PinyinTypoCorrectionType type);
+
+/**
+ * Return true if any typo correction marker is set.
+ */
+LIBIMEPINYIN_EXPORT bool isTypoCorrection(PinyinFuzzyFlags flags);
+
+/**
+ * Return the edit type recorded in the flags.
+ */
+LIBIMEPINYIN_EXPORT PinyinTypoCorrectionType
+typoCorrectionType(PinyinFuzzyFlags flags);
+
+/**
+ * Return the flags that mark a typo correction of the given edit type.
+ */
+LIBIMEPINYIN_EXPORT PinyinFuzzyFlags
+typoCorrectionFlags(PinyinTypoCorrectionType type);
+
+/**
+ * Return flags that only accept plain pinyin, without typo/ambiguity-prone
+ * correction bits. Used to decide whether a syllable is already valid.
+ */
+inline PinyinFuzzyFlags pinyinStrictTypoBaseFlags(PinyinFuzzyFlags flags) {
+    return flags.unset(PinyinFuzzyFlag::TypoCorrection)
+        .unset(PinyinFuzzyFlag::TypoCorrectionDelete)
+        .unset(PinyinFuzzyFlag::TypoCorrectionInsert)
+        .unset(PinyinFuzzyFlag::TypoCorrectionSwap)
+        .unset(PinyinFuzzyFlag::TypoCorrectionReplace)
+        .unset(PinyinFuzzyFlag::AdvancedTypo)
+        .unset(PinyinFuzzyFlag::Correction)
+        .unset(PinyinFuzzyFlag::CommonTypo);
+}
 
 enum class PinyinInitial : char {
     Invalid = 0,

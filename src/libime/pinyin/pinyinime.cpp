@@ -10,6 +10,7 @@
 #include <string>
 #include <utility>
 #include <fcitx-utils/connectableobject.h>
+#include <fcitx-utils/log.h>
 #include <fcitx-utils/macros.h>
 #include "libime/core/decoder.h"
 #include "libime/core/lattice.h"
@@ -73,7 +74,16 @@ PinyinFuzzyFlags PinyinIME::fuzzyFlags() const {
 
 void PinyinIME::setFuzzyFlags(PinyinFuzzyFlags flags) {
     FCITX_D();
+    const bool oldTypoCorrection =
+        d->flags_.test(PinyinFuzzyFlag::TypoCorrection);
+    const bool newTypoCorrection =
+        flags.test(PinyinFuzzyFlag::TypoCorrection);
     d->flags_ = flags;
+    if (oldTypoCorrection != newTypoCorrection) {
+        FCITX_INFO() << "Pinyin typo correction "
+                     << (newTypoCorrection ? "enabled" : "disabled")
+                     << " (flags=" << flags << ")";
+    }
     emit<PinyinIME::optionChanged>();
 }
 

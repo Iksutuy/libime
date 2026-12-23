@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <iostream>
 #include <memory>
@@ -18,6 +20,7 @@
 #include "libime/core/historybigram.h"
 #include "libime/core/lattice.h"
 #include "libime/core/userlanguagemodel.h"
+#include "libime/pinyin/constants.h"
 #include "libime/pinyin/pinyincontext.h"
 #include "libime/pinyin/pinyindecoder.h"
 #include "libime/pinyin/pinyindictionary.h"
@@ -45,6 +48,15 @@ void checkCandidatesToCursorSet(const PinyinContext &context) {
     }
 
     FCITX_ASSERT(candidates == context.candidatesToCursorSet());
+}
+
+
+bool hasTypoCorrection(const SentenceResult &candidate) {
+    return std::ranges::any_of(
+        candidate.sentence(), [](const LatticeNode *node) {
+            return node->as<PinyinLatticeNode>().typoCorrectionType() !=
+                   PinyinTypoCorrectionType::None;
+        });
 }
 
 } // namespace
@@ -358,6 +370,85 @@ int main() {
         c.learn();
         c.clear();
         FCITX_ASSERT(ime.model()->history().containsBigram("他", "爱"));
+    }
+
+
+    {
+        // Edit-level typo correction must be opt-in and must keep exact
+        // matches first for legitimate input.
+        auto baseFlags = PinyinFuzzyFlags{
+            PinyinFuzzyFlag::CommonTypo, PinyinFuzzyFlag::AdvancedTypo,
+            PinyinFuzzyFlag::Letter,    PinyinFuzzyFlag::Inner,
+            PinyinFuzzyFlag::InnerShort, PinyinFuzzyFlag::PartialFinal,
+            PinyinFuzzyFlag::VE_UE};
+
+        ime.setFuzzyFlags(baseFlags);
+        PinyinContext exactCtx(&ime);
+        exactCtx.type("aishangnni");
+        FCITX_ASSERT(!exactCtx.candidates().empty());
+        FCITX_ASSERT(exactCtx.candidates().front().toString() == "爱上你你");
+        FCITX_ASSERT(!hasTypoCorrection(exactCtx.candidates().front()));
+
+        ime.setFuzzyFlags(baseFlags | PinyinFuzzyFlag::TypoCorrection);
+        PinyinContext typoCtx(&ime);
+
+        typoCtx.type("aishangnni");
+        FCITX_ASSERT(!typoCtx.candidates().empty());
+        FCITX_ASSERT(typoCtx.candidates().front().toString() == "爱上你")
+            << typoCtx.candidates().front().toString();
+        FCITX_ASSERT(hasTypoCorrection(typoCtx.candidates().front()));
+        checkCandidateSet(typoCtx);
+        FCITX_ASSERT(typoCtx.candidatesToCursor().size() > 0);
+
+        typoCtx.clear();
+        typoCtx.type("aishangni");
+        FCITX_ASSERT(!typoCtx.candidates().empty());
+        FCITX_ASSERT(typoCtx.candidates().front().toString() == "爱上你");
+        const float exactScore = typoCtx.candidates().front().score();
+        typoCtx.clear();
+        typoCtx.type("aishangnni");
+        FCITX_ASSERT(!typoCtx.candidates().empty());
+        const float typoScore = typoCtx.candidates().front().score();
+        // One edit-level correction applies the configured penalty (factor 5
+        // times log10(0.5)) and lets the LM rerank the corrected sentence.
+        const float expectedCost =
+            PINYIN_TYPO_CORRECTION_COST_FACTOR * std::log10(0.5F);
+        FCITX_ASSERT(
+            std::abs((exactScore - typoScore) - (-expectedCost)) < 0.01F)
+            << exactScore << " " << typoScore;
+
+        typoCtx.clear();
+        typoCtx.type("woainni");
+        FCITX_ASSERT(!typoCtx.candidates().empty());
+        FCITX_ASSERT(typoCtx.candidates().front().toString() == "我爱你")
+            << typoCtx.candidates().front().toString();
+        FCITX_ASSERT(hasTypoCorrection(typoCtx.candidates().front()));
+
+        const std::vector<std::pair<std::string, std::string>> exactFirst = {
+            {"jinni", "金妮"}, {"fannao", "烦恼"}, {"nhao", "你好"},
+            {"womend", "我们的"}, {"xian", "先"}, {"xi'an", "西安"},
+            {"shabi", "傻逼"}, {"hello", "和来咯"}};
+        for (const auto &[input, expected] : exactFirst) {
+            typoCtx.clear();
+            typoCtx.type(input);
+            FCITX_ASSERT(!typoCtx.candidates().empty()) << input;
+            FCITX_ASSERT(typoCtx.candidates().front().toString() == expected)
+                << input << " got " << typoCtx.candidates().front().toString();
+            for (const auto &candidate : typoCtx.candidates()) {
+                FCITX_ASSERT(!hasTypoCorrection(candidate))
+                    << input << " must not be typo-corrected: "
+                    << candidate.toString();
+            }
+        }
+
+        ime.setFuzzyFlags(baseFlags);
+        PinyinContext offCtx(&ime);
+        offCtx.type("aishangnni");
+        FCITX_ASSERT(!offCtx.candidates().empty());
+        FCITX_ASSERT(offCtx.candidates().front().toString() == "爱上你你");
+        for (const auto &candidate : offCtx.candidates()) {
+            FCITX_ASSERT(!hasTypoCorrection(candidate));
+        }
     }
 
     return 0;

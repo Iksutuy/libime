@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
+#include <algorithm>
 #include <cstddef>
 #include <stdexcept>
 #include <string>
@@ -48,6 +49,71 @@ void dfs(const SegmentGraph &segs,
 void check(std::string py, PinyinFuzzyFlags flags,
            const std::vector<std::string> &expectedMatch) {
     dfs(PinyinEncoder::parseUserPinyin(std::move(py), flags), expectedMatch);
+}
+
+std::string typoTypeName(PinyinTypoCorrectionType type) {
+    switch (type) {
+    case PinyinTypoCorrectionType::None:
+        return "none";
+    case PinyinTypoCorrectionType::RepeatDelete:
+        return "repeat";
+    case PinyinTypoCorrectionType::MissingInsert:
+        return "insert";
+    case PinyinTypoCorrectionType::AdjacentSwap:
+        return "swap";
+    case PinyinTypoCorrectionType::NeighborReplace:
+        return "replace";
+    }
+    return "unknown";
+}
+
+std::vector<std::string> collectTypoCorrections(std::string_view raw,
+                                                PinyinFuzzyFlags flags) {
+    std::vector<std::string> result;
+    auto syls =
+        PinyinEncoder::stringToSyllablesWithFuzzyFlags(raw, nullptr, flags);
+    for (const auto &p : syls) {
+        for (const auto &f : p.second) {
+            if (!isTypoCorrection(f.second)) {
+                continue;
+            }
+            FCITX_ASSERT(typoCorrectionType(f.second) !=
+                         PinyinTypoCorrectionType::None);
+            result.push_back(
+                PinyinEncoder::initialToString(p.first) +
+                PinyinEncoder::finalToString(f.first) + ":" +
+                typoTypeName(typoCorrectionType(f.second)));
+        }
+    }
+    std::sort(result.begin(), result.end());
+    return result;
+}
+
+void checkTypo(std::string_view raw, PinyinFuzzyFlags flags,
+               std::vector<std::string> expected) {
+    std::sort(expected.begin(), expected.end());
+    auto result = collectTypoCorrections(raw, flags);
+    FCITX_ASSERT(result == expected)
+        << "raw=" << raw << " result=" << result << " expected=" << expected;
+}
+
+bool hasPath(const SegmentGraph &graph,
+             const std::vector<std::string> &expected) {
+    bool found = false;
+    graph.dfs([&found, &expected](const SegmentGraphBase &segs,
+                                 const std::vector<size_t> &path) {
+        size_t start = 0;
+        std::vector<std::string> result;
+        for (auto end : path) {
+            result.push_back(std::string(segs.segment(start, end)));
+            start = end;
+        }
+        if (result == expected) {
+            found = true;
+        }
+        return true;
+    });
+    return found;
 }
 
 int main() {
@@ -316,6 +382,50 @@ int main() {
         graph = PinyinEncoder::parseUserShuangpin("wokeyityxzboli", sp,
                                                   PinyinFuzzyFlag::Correction);
         dfs(graph, {"wo", "ke", "yi", "ty", "x", "z", "bo", "li"});
+    }
+
+
+    {
+        const auto typo = PinyinFuzzyFlags{PinyinFuzzyFlag::TypoCorrection};
+        checkTypo("nni", typo, {"ni:repeat", "nin:swap"});
+        checkTypo("shag", typo, {"shang:insert"});
+        checkTypo("in", typo, {"ni:swap"});
+        checkTypo("shhang", typo, {"shang:repeat", "shuang:replace"});
+        checkTypo("shab", typo, {"shan:replace"});
+        checkTypo("gi", typo, {});
+
+        // Legitimate input must not produce edit-level corrections.
+        checkTypo("jinn", typo, {"jin:repeat"});
+        checkTypo("fann", typo, {"fan:repeat"});
+        checkTypo("haoo", typo, {"hao:repeat"});
+        checkTypo("fannao", typo, {});
+        checkTypo("nhao", typo, {});
+        checkTypo("womend", typo, {});
+        checkTypo("llo", typo, {});
+        checkTypo("xian", typo, {});
+        checkTypo("nni", PinyinFuzzyFlags{PinyinFuzzyFlag::None}, {});
+
+        check("aishangnni", typo, {"ai", "shang", "nni"});
+        check("aishagni", typo, {"ai", "shag", "ni"});
+        check("aishangin", typo, {"ai", "shang", "in"});
+        check("shab", typo, {"shab"});
+        check("aishhangni", typo, {"ai", "shhang", "ni"});
+        check("fannao", typo, {"fan", "nao"});
+        check("jinni", typo, {"jin", "ni"});
+        check("hello", typo, {"he", "l", "lo"});
+        check("xi'an", typo, {"xi", "'", "an"});
+        check("nhao", typo, {"n", "hao"});
+        check("womend", typo, {"wo", "men", "d"});
+
+        auto fannaoGraph = PinyinEncoder::parseUserPinyin("fannao", typo);
+        FCITX_ASSERT(!hasPath(fannaoGraph, {"fa", "nna", "o"}))
+            << "fannao must not be typo-corrected across a syllable boundary";
+        auto helloGraph = PinyinEncoder::parseUserPinyin("hello", typo);
+        FCITX_ASSERT(!hasPath(helloGraph, {"he", "llo"}))
+            << "hello must not be typo-corrected";
+        auto jinniGraph = PinyinEncoder::parseUserPinyin("jinni", typo);
+        FCITX_ASSERT(!hasPath(jinniGraph, {"jinn", "i"}))
+            << "jinni must not be typo-corrected";
     }
 
     return 0;

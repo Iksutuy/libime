@@ -10,6 +10,8 @@ namespace libime {
 constexpr float PINYIN_DISTANCE_PENALTY_FACTOR = 1.8;
 constexpr int PINYIN_ADVACNED_TYPO_FUZZY_FACTOR = 5;
 constexpr int PINYIN_CORRECTION_FUZZY_FACTOR = 10;
+// Multiplier of fuzzyCost for one edit-level typo correction.
+constexpr int PINYIN_TYPO_CORRECTION_COST_FACTOR = 5;
 } // namespace libime
 
 #endif // _FCITX_LIBIME_PINYIN_CONSTANTS_H_

@@ -29,6 +29,7 @@ public:
 
     const std::string &encodedPinyin() const;
     bool isCorrection() const;
+    PinyinTypoCorrectionType typoCorrectionType() const;
     bool anyCorrectionOnPath() const;
 
 private:

@@ -5,7 +5,10 @@
  */
 #include "pinyincontext.h"
 #include <algorithm>
+#include <array>
 #include <cassert>
+#include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <functional>
 #include <iterator>
@@ -25,6 +28,7 @@
 #include <fcitx-utils/charutils.h>
 #include <fcitx-utils/inputbuffer.h>
 #include <fcitx-utils/keysym.h>
+#include <fcitx-utils/log.h>
 #include <fcitx-utils/macros.h>
 #include <fcitx-utils/signals.h>
 #include <fcitx-utils/stringutils.h>
@@ -671,6 +675,7 @@ State PinyinContext::state() const {
 
 void PinyinContext::update() {
     FCITX_D();
+    const auto updateStart = std::chrono::steady_clock::now();
     if (empty()) {
         clear();
         return;
@@ -829,6 +834,49 @@ void PinyinContext::update() {
                     duplicateByRange.insert(std::move(byRange));
                     return false;
                 });
+        }
+
+        if (d->ime_->fuzzyFlags().test(PinyinFuzzyFlag::TypoCorrection)) {
+            std::array<size_t, 5> typeCounts{};
+            size_t typoCandidateCount = 0;
+            size_t typoNodeCount = 0;
+            float bestTypoScore = -std::numeric_limits<float>::max();
+            for (const auto &candidate : d->candidates_) {
+                bool hasTypo = false;
+                for (const auto *node : candidate.sentence()) {
+                    const auto type =
+                        node->as<PinyinLatticeNode>().typoCorrectionType();
+                    if (type != PinyinTypoCorrectionType::None) {
+                        hasTypo = true;
+                        ++typoNodeCount;
+                        ++typeCounts[static_cast<size_t>(type)];
+                    }
+                }
+                if (hasTypo) {
+                    ++typoCandidateCount;
+                    bestTypoScore = std::max(bestTypoScore, candidate.score());
+                }
+            }
+            if (typoCandidateCount > 0) {
+                const auto elapsedMs =
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - updateStart)
+                        .count();
+                FCITX_INFO()
+                    << "Pinyin typo correction candidates="
+                    << typoCandidateCount << "/" << d->candidates_.size()
+                    << " nodes=" << typoNodeCount
+                    << " repeatDelete=" << typeCounts[1]
+                    << " missingInsert=" << typeCounts[2]
+                    << " adjacentSwap=" << typeCounts[3]
+                    << " neighborReplace=" << typeCounts[4]
+                    << " bestScore=" << bestTypoScore
+                    << " editCost="
+                    << (PINYIN_TYPO_CORRECTION_COST_FACTOR *
+                        std::log10(0.5F))
+                    << " inputLength=" << userInput().size()
+                    << " elapsedMs=" << elapsedMs;
+            }
         }
 
         d->candidatesToCursorNeedUpdate_ = true;

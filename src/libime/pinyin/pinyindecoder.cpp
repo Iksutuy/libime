@@ -40,6 +40,13 @@ bool PinyinLatticeNode::isCorrection() const {
     return d_ptr->isCorrection_;
 }
 
+PinyinTypoCorrectionType PinyinLatticeNode::typoCorrectionType() const {
+    if (!d_ptr) {
+        return PinyinTypoCorrectionType::None;
+    }
+    return d_ptr->typoType_;
+}
+
 bool PinyinLatticeNode::anyCorrectionOnPath() const {
     const auto *pivot = this;
     while (pivot) {

@@ -11,16 +11,21 @@
 #include <libime/core/historybigram.h>
 #include <libime/core/languagemodel.h>
 #include <libime/core/lattice.h>
+#include <libime/pinyin/pinyinencoder.h>
 
 namespace libime {
 
 class PinyinLatticeNodePrivate : public LatticeNodeData {
 public:
-    PinyinLatticeNodePrivate(std::string_view encodedPinyin, bool isCorrection)
-        : encodedPinyin_(encodedPinyin), isCorrection_(isCorrection) {}
+    PinyinLatticeNodePrivate(
+        std::string_view encodedPinyin, bool isCorrection,
+        PinyinTypoCorrectionType typoType = PinyinTypoCorrectionType::None)
+        : encodedPinyin_(encodedPinyin), isCorrection_(isCorrection),
+          typoType_(typoType) {}
 
     std::string encodedPinyin_;
     bool isCorrection_ = false;
+    PinyinTypoCorrectionType typoType_ = PinyinTypoCorrectionType::None;
 };
 
 class PinyinWordNode : public WordNode {

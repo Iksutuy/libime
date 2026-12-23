@@ -25,7 +25,12 @@
 
 namespace libime {
 
-using PinyinTriePosition = std::pair<uint64_t, size_t>;
+struct PinyinTriePosition {
+    uint64_t pos_ = 0;
+    size_t fuzzies_ = 0;
+    size_t typoCount_ = 0;
+    PinyinTypoCorrectionType typoType_ = PinyinTypoCorrectionType::None;
+};
 using PinyinTriePositions = std::vector<PinyinTriePosition>;
 
 // Matching result for a specific PinyinTrie.
