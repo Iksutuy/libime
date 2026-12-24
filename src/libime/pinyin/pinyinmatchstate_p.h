@@ -30,7 +30,12 @@ struct PinyinTriePosition {
     uint64_t pos_ = 0;
     size_t fuzzies_ = 0;
     size_t typoCount_ = 0;
+    // Cumulative cost factor of all edits on the path (including the second
+    // edit surcharge), already multiplied by the edit cost factors.
+    size_t typoCostFactor_ = 0;
     PinyinTypoCorrectionType typoType_ = PinyinTypoCorrectionType::None;
+    PinyinTypoCorrectionType typoSecondType_ =
+        PinyinTypoCorrectionType::None;
 };
 using PinyinTriePositions = std::vector<PinyinTriePosition>;
 
@@ -50,14 +55,26 @@ struct MatchedPinyinTrieNodes {
 // A cache to store the matched word, encoded Full Pinyin for this word and the
 // adjustment score.
 struct PinyinMatchResult {
-    PinyinMatchResult(std::string_view s, float value,
-                      std::string_view encodedPinyin, bool isCorrection)
+    PinyinMatchResult(
+        std::string_view s, float value, std::string_view encodedPinyin,
+        bool isCorrection,
+        PinyinTypoCorrectionType typoType = PinyinTypoCorrectionType::None,
+        size_t typoCount = 0, size_t typoCostFactor = 0,
+        PinyinTypoCorrectionType typoSecondType =
+            PinyinTypoCorrectionType::None)
         : word_(s, InvalidWordIndex), value_(value),
-          encodedPinyin_(encodedPinyin), isCorrection_(isCorrection) {}
+          encodedPinyin_(encodedPinyin), isCorrection_(isCorrection),
+          typoType_(typoType), typoCount_(typoCount),
+          typoCostFactor_(typoCostFactor), typoSecondType_(typoSecondType) {}
     WordNode word_;
     float value_ = 0.0F;
     std::string encodedPinyin_;
     bool isCorrection_ = false;
+    PinyinTypoCorrectionType typoType_ = PinyinTypoCorrectionType::None;
+    size_t typoCount_ = 0;
+    size_t typoCostFactor_ = 0;
+    PinyinTypoCorrectionType typoSecondType_ =
+        PinyinTypoCorrectionType::None;
 };
 
 // class to store current SegmentGraphPath leads to this match and the match

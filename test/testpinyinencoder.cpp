@@ -12,6 +12,7 @@
 #include <vector>
 #include <fcitx-utils/log.h>
 #include "libime/core/segmentgraph.h"
+#include "libime/pinyin/constants.h"
 #include "libime/pinyin/pinyincorrectionprofile.h"
 #include "libime/pinyin/pinyinencoder.h"
 #include "libime/pinyin/shuangpinprofile.h"
@@ -65,6 +66,8 @@ std::string typoTypeName(PinyinTypoCorrectionType type) {
         return "replace";
     case PinyinTypoCorrectionType::Substitute:
         return "substitute";
+    case PinyinTypoCorrectionType::DeleteLetter:
+        return "delete-letter";
     }
     return "unknown";
 }
@@ -498,6 +501,97 @@ int main() {
         FCITX_ASSERT(maxEdgeGraph.checkGraph());
         FCITX_ASSERT(countTypoEdges(maxEdgeGraph, typo) == 32)
             << countTypoEdges(maxEdgeGraph, typo);
+
+        // M2.2: DeleteLetter is a single edit controlled by TypoCorrection.
+        checkTypo("shabng", typo, {"shang:delete-letter"});
+        checkTypo("haoo", typo, {"hao:repeat"});
+        checkTypo("nhao", typo, {});
+        checkTypo("nihao", typo, {});
+        checkTypo("bani", typo, {});
+        checkTypo("sihang", typo, {});
+        checkTypo("beijin", typo, {});
+
+        // The option bit alone is neither a typo marker nor an enabler.
+        const auto twoEditOnly = PinyinFuzzyFlags{
+            PinyinFuzzyFlag::TypoCorrectionTwoEdit};
+        FCITX_ASSERT(!isTypoCorrection(twoEditOnly));
+        FCITX_ASSERT(typoCorrectionType(twoEditOnly) ==
+                     PinyinTypoCorrectionType::None);
+        checkTypo("shabng", twoEditOnly, {});
+        checkTypo("nni", twoEditOnly, {});
+
+        const auto deleteLetterFlags =
+            typoCorrectionFlags(PinyinTypoCorrectionType::DeleteLetter);
+        FCITX_ASSERT(isTypoCorrection(deleteLetterFlags));
+        FCITX_ASSERT(typoCorrectionType(deleteLetterFlags) ==
+                     PinyinTypoCorrectionType::DeleteLetter);
+        FCITX_ASSERT(typoCorrectionCostFactor(
+                         PinyinTypoCorrectionType::DeleteLetter) ==
+                     PINYIN_TYPO_CORRECTION_COST_FACTOR);
+
+        // DeleteLetter produces a single correction edge for shabng, while
+        // already-parseable sequences must not get a DeleteLetter edge.
+        auto shabngGraph = PinyinEncoder::parseUserPinyin("shabng", typo);
+        FCITX_ASSERT(hasEdge(shabngGraph, 0, 6));
+        for (std::string_view exact :
+             {"nihao", "bani", "nhao", "sihang", "beijin"}) {
+            auto graph = PinyinEncoder::parseUserPinyin(
+                std::string(exact), typo);
+            FCITX_ASSERT(!hasEdge(graph, 0, exact.size()))
+                << exact << " must not get a whole-input typo edge";
+        }
+        // haoo/nihaoo keep RepeatDelete (haoo -> hao) and stay typo-free
+        // for the already parseable full input.
+        auto nihaooGraph = PinyinEncoder::parseUserPinyin("nihaoo", typo);
+        FCITX_ASSERT(hasEdge(nihaooGraph, 2, 6));
+        FCITX_ASSERT(!hasEdge(nihaooGraph, 0, 6));
+
+        // M2.2: two edits across separate fragments are only generated when
+        // TypoCorrectionTwoEdit is enabled. "in" is not strictly parseable
+        // (a fragment starting with i/u/v is rejected without Letter), so the
+        // nni edge needs a remaining edit budget of one.
+        const auto twoEdit =
+            typo | PinyinFuzzyFlag::TypoCorrectionTwoEdit;
+        auto nniSingleGraph = PinyinEncoder::parseUserPinyin("nniin", typo);
+        FCITX_ASSERT(!hasPath(nniSingleGraph, {"nni", "in"}));
+        auto nniTwoGraph = PinyinEncoder::parseUserPinyin("nniin", twoEdit);
+        FCITX_ASSERT(hasPath(nniTwoGraph, {"nni", "in"}));
+        auto nnihoomaTwo = PinyinEncoder::parseUserPinyin("nnihooma", twoEdit);
+        FCITX_ASSERT(hasPath(nnihoomaTwo, {"nni", "hoo", "ma"}));
+        // Rescue edges (valid complete syllables swallowed by a longer fuzzy
+        // match) do not consume an edit and must still appear after the
+        // two-edit budget is exhausted.
+        auto budgetGraph =
+            PinyinEncoder::parseUserPinyin("inninnxian", twoEdit);
+        FCITX_ASSERT(hasEdge(budgetGraph, 6, 8));
+        FCITX_ASSERT(hasEdge(budgetGraph, 6, 9));
+        FCITX_ASSERT(hasPath(budgetGraph, {"inn", "inn", "xi", "an"}));
+
+        // TwoEdit=false must keep M2.1's conservative exactCovered behavior
+        // with the Android-like fuzzy set: the fuzzy "nnih" edge blocks the
+        // hoo correction at position 3 until TwoEdit is enabled.
+        const PinyinFuzzyFlags androidFlags{
+            PinyinFuzzyFlag::VE_UE, PinyinFuzzyFlag::CommonTypo,
+            PinyinFuzzyFlag::AdvancedTypo, PinyinFuzzyFlag::Letter,
+            PinyinFuzzyFlag::Inner, PinyinFuzzyFlag::InnerShort,
+            PinyinFuzzyFlag::TypoCorrection, PinyinFuzzyFlag::Correction};
+        PinyinCorrectionProfile profile(
+            BuiltinPinyinCorrectionProfile::Qwerty);
+        auto defaultAndroid = PinyinEncoder::parseUserPinyin(
+            "nnihooma", &profile, androidFlags);
+        FCITX_ASSERT(!hasEdge(defaultAndroid, 3, 6));
+        auto twoAndroid = PinyinEncoder::parseUserPinyin(
+            "nnihooma", &profile,
+            androidFlags | PinyinFuzzyFlag::TypoCorrectionTwoEdit);
+        FCITX_ASSERT(hasEdge(twoAndroid, 3, 6));
+        auto shTwoGraph = PinyinEncoder::parseUserPinyin("shhangnni", twoEdit);
+        FCITX_ASSERT(hasPath(shTwoGraph, {"shhang", "nni"}));
+        checkTypo("shabng", twoEdit, {"shang:delete-letter"});
+
+        // A legitimate exact sequence is kept intact under two-edit mode.
+        auto beijinTwo = PinyinEncoder::parseUserPinyin("beijin", twoEdit);
+        FCITX_ASSERT(hasPath(beijinTwo, {"bei", "jin"}));
+        FCITX_ASSERT(!hasEdge(beijinTwo, 0, 6));
     }
 
     return 0;

@@ -78,13 +78,30 @@ void PinyinIME::setFuzzyFlags(PinyinFuzzyFlags flags) {
     FCITX_D();
     const bool oldTypoCorrection =
         d->flags_.test(PinyinFuzzyFlag::TypoCorrection);
+    const bool oldTwoEdit =
+        d->flags_.test(PinyinFuzzyFlag::TypoCorrectionTwoEdit);
+    if (!flags.test(PinyinFuzzyFlag::TypoCorrection)) {
+        // Typo markers and the two-edit option are only meaningful while
+        // TypoCorrection is enabled. Drop every internal bit so disabling
+        // TypoCorrection returns to plain parsing with no typo edits.
+        flags = flags.unset(PinyinFuzzyFlag::TypoCorrectionDelete)
+                    .unset(PinyinFuzzyFlag::TypoCorrectionInsert)
+                    .unset(PinyinFuzzyFlag::TypoCorrectionSwap)
+                    .unset(PinyinFuzzyFlag::TypoCorrectionReplace)
+                    .unset(PinyinFuzzyFlag::TypoCorrectionSubstitute)
+                    .unset(PinyinFuzzyFlag::TypoCorrectionDeleteLetter)
+                    .unset(PinyinFuzzyFlag::TypoCorrectionTwoEdit);
+    }
     const bool newTypoCorrection =
         flags.test(PinyinFuzzyFlag::TypoCorrection);
+    const bool newTwoEdit =
+        flags.test(PinyinFuzzyFlag::TypoCorrectionTwoEdit);
     d->flags_ = flags;
-    if (oldTypoCorrection != newTypoCorrection) {
+    if (oldTypoCorrection != newTypoCorrection || oldTwoEdit != newTwoEdit) {
         FCITX_INFO() << "Pinyin typo correction "
                      << (newTypoCorrection ? "enabled" : "disabled")
-                     << " (flags=" << flags << ")";
+                     << " (flags=" << flags << ", twoEdit="
+                     << (newTwoEdit ? "enabled" : "disabled") << ")";
     }
     emit<PinyinIME::optionChanged>();
 }

@@ -47,6 +47,28 @@ PinyinTypoCorrectionType PinyinLatticeNode::typoCorrectionType() const {
     return d_ptr->typoType_;
 }
 
+PinyinTypoCorrectionType
+PinyinLatticeNode::typoCorrectionSecondType() const {
+    if (!d_ptr) {
+        return PinyinTypoCorrectionType::None;
+    }
+    return d_ptr->typoSecondType_;
+}
+
+size_t PinyinLatticeNode::typoCorrectionCount() const {
+    if (!d_ptr) {
+        return 0;
+    }
+    return d_ptr->typoCount_;
+}
+
+size_t PinyinLatticeNode::typoCorrectionCostFactor() const {
+    if (!d_ptr) {
+        return 0;
+    }
+    return d_ptr->typoCostFactor_;
+}
+
 bool PinyinLatticeNode::anyCorrectionOnPath() const {
     const auto *pivot = this;
     while (pivot) {

@@ -178,6 +178,8 @@ bool isCleanTypoBoundary(const SegmentGraph &graph,
 
 size_t fuzzyFactor(PinyinFuzzyFlags flags) {
     size_t factor = 0;
+    // TypoCorrectionTwoEdit is an option bit, never a fuzzy match.
+    flags = flags.unset(PinyinFuzzyFlag::TypoCorrectionTwoEdit);
     if (isTypoCorrection(flags)) {
         // Typo correction cost is tracked separately by PinyinTriePosition.
         flags = flags.unset(PinyinFuzzyFlag::TypoCorrection)
@@ -185,7 +187,8 @@ size_t fuzzyFactor(PinyinFuzzyFlags flags) {
                     .unset(PinyinFuzzyFlag::TypoCorrectionInsert)
                     .unset(PinyinFuzzyFlag::TypoCorrectionSwap)
                     .unset(PinyinFuzzyFlag::TypoCorrectionReplace)
-                    .unset(PinyinFuzzyFlag::TypoCorrectionSubstitute);
+                    .unset(PinyinFuzzyFlag::TypoCorrectionSubstitute)
+                    .unset(PinyinFuzzyFlag::TypoCorrectionDeleteLetter);
     }
     if (flags.test(PinyinFuzzyFlag::Correction)) {
         flags = flags.unset(PinyinFuzzyFlag::Correction);
@@ -398,17 +401,34 @@ PinyinTriePositions traverseAlongPathOneStepBySyllables(
                 next.pos_ = pos;
                 next.fuzzies_ = fuzzies + fuzzyFactor;
                 next.typoCount_ = pr.typoCount_;
+                next.typoCostFactor_ = pr.typoCostFactor_;
                 next.typoType_ = pr.typoType_;
+                next.typoSecondType_ = pr.typoSecondType_;
                 if (isTypoCorrection(flags)) {
-                    if (next.typoCount_ >= 1) {
-                        // Only a single edit is allowed for each path.
+                    const size_t maxEdits =
+                        flags.test(PinyinFuzzyFlag::TypoCorrectionTwoEdit)
+                            ? 2
+                            : 1;
+                    if (next.typoCount_ >= maxEdits) {
                         FCITX_DEBUG()
                             << "Pinyin typo correction skipped: path already "
-                               "contains one edit";
+                               "contains maximum edits: maxEdits="
+                            << maxEdits;
                         return;
                     }
-                    next.typoCount_ = 1;
-                    next.typoType_ = typoCorrectionType(flags);
+                    const auto editType = typoCorrectionType(flags);
+                    const size_t edit = next.typoCount_ + 1;
+                    next.typoCostFactor_ += static_cast<size_t>(
+                        typoCorrectionCostFactor(editType)) +
+                        (edit > 1
+                             ? PINYIN_TYPO_SECOND_EDIT_EXTRA_COST_FACTOR
+                             : 0);
+                    next.typoCount_ = edit;
+                    if (edit == 1) {
+                        next.typoType_ = editType;
+                    } else {
+                        next.typoSecondType_ = editType;
+                    }
                 }
                 positions.push_back(next);
             };
@@ -437,9 +457,14 @@ void matchWordsOnTrie(const PinyinTrie *userDict, const MatchedPinyinPath &path,
         const size_t fuzzies = pr.fuzzies_;
         const size_t typoCount = pr.typoCount_;
         const auto typoType = pr.typoType_;
+        const auto typoSecondType = pr.typoSecondType_;
+        const size_t typoCostFactor =
+            pr.typoCostFactor_ != 0
+                ? pr.typoCostFactor_
+                : typoCount *
+                      static_cast<size_t>(typoCorrectionCostFactor(typoType));
         const float extraCost =
-            fuzzies * fuzzyCost +
-            typoCount * typoCorrectionCostFactor(typoType) * fuzzyCost;
+            fuzzies * fuzzyCost + typoCostFactor * fuzzyCost;
         // This is an inaccuration estimation, since fuzzies may contain real
         // fuzzy pinyin. But since this value is 10, it is a good estimate.
         // After all 10 fuzzies in a word is kinda impossible.
@@ -447,8 +472,8 @@ void matchWordsOnTrie(const PinyinTrie *userDict, const MatchedPinyinPath &path,
             fuzzies >= PINYIN_CORRECTION_FUZZY_FACTOR || typoCount > 0;
         if (matchLongWord) {
             path.trie()->foreach(
-                [userDict, &path, &callback, extraCost, isCorrection,
-                 typoType](
+                [userDict, &path, &callback, extraCost, isCorrection, typoType,
+                 typoCount, typoCostFactor, typoSecondType](
                     PinyinTrie::value_type value, size_t len, uint64_t pos) {
                     std::string s;
                     s.reserve(len + (path.size() * 2));
@@ -470,7 +495,8 @@ void matchWordsOnTrie(const PinyinTrie *userDict, const MatchedPinyinPath &path,
 
                         callback(encodedPinyin, hanzi,
                                  value + extraCost + overLengthCost,
-                                 isCorrection, typoType);
+                                 isCorrection, typoType, typoCount,
+                                 typoCostFactor, typoSecondType);
                     }
                     return true;
                 },
@@ -483,7 +509,8 @@ void matchWordsOnTrie(const PinyinTrie *userDict, const MatchedPinyinPath &path,
             }
 
             path.trie()->foreach(
-                [&path, &callback, extraCost, isCorrection, typoType](
+                [&path, &callback, extraCost, isCorrection, typoType,
+                 typoCount, typoCostFactor, typoSecondType](
                     PinyinTrie::value_type value, size_t len, uint64_t pos) {
                     std::string s;
                     s.reserve(len + (path.size() * 2) + 1);
@@ -492,7 +519,8 @@ void matchWordsOnTrie(const PinyinTrie *userDict, const MatchedPinyinPath &path,
                     auto encodedPinyin = view.substr(0, path.size() * 2);
                     auto hanzi = view.substr((path.size() * 2) + 1);
                     callback(encodedPinyin, hanzi, value + extraCost,
-                             isCorrection, typoType);
+                             isCorrection, typoType, typoCount,
+                             typoCostFactor, typoSecondType);
                     return true;
                 },
                 pos);
@@ -523,22 +551,16 @@ bool PinyinDictionaryPrivate::matchWordsForOnePath(
     const bool matchLongWord =
         (path.path_.back() == &context.graph_.end() && matchLongWordEnabled);
 
-    auto pathTypoType = [&path]() {
-        for (const auto &position : path.triePositions()) {
-            if (position.typoType_ != PinyinTypoCorrectionType::None) {
-                return position.typoType_;
-            }
-        }
-        return PinyinTypoCorrectionType::None;
-    };
-    const auto cachedTypoType = pathTypoType();
     auto foundOneWord = [&path, &prevNode, &matched, &context](
                             std::string_view encodedPinyin, WordNode &word,
                             float cost, bool isCorrection,
-                            PinyinTypoCorrectionType typoType) {
+                            PinyinTypoCorrectionType typoType,
+                            size_t typoCount, size_t typoCostFactor,
+                            PinyinTypoCorrectionType typoSecondType) {
         context.callback_(path.path_, word, cost,
                           std::make_unique<PinyinLatticeNodePrivate>(
-                              encodedPinyin, isCorrection, typoType));
+                              encodedPinyin, isCorrection, typoType, typoCount,
+                              typoCostFactor, typoSecondType));
         if (path.size() == 1 &&
             path.path_[path.path_.size() - 2] == &prevNode) {
             matched = true;
@@ -561,9 +583,12 @@ bool PinyinDictionaryPrivate::matchWordsForOnePath(
                 q->trie(PinyinDictionary::UserDict), path, matchLongWordEnabled,
                 [&items](std::string_view encodedPinyin, std::string_view hanzi,
                          float cost, bool isCorrection,
-                         PinyinTypoCorrectionType /*typoType*/) {
-                    items.emplace_back(hanzi, cost, encodedPinyin,
-                                       isCorrection);
+                         PinyinTypoCorrectionType typoType, size_t typoCount,
+                         size_t typoCostFactor,
+                         PinyinTypoCorrectionType typoSecondType) {
+                    items.emplace_back(hanzi, cost, encodedPinyin, isCorrection,
+                                       typoType, typoCount, typoCostFactor,
+                                       typoSecondType);
                 });
         }
         for (auto &item : *result) {
@@ -572,7 +597,8 @@ bool PinyinDictionaryPrivate::matchWordsForOnePath(
                 continue;
             }
             foundOneWord(item.encodedPinyin_, item.word_, item.value_,
-                         item.isCorrection_, cachedTypoType);
+                         item.isCorrection_, item.typoType_, item.typoCount_,
+                         item.typoCostFactor_, item.typoSecondType_);
         }
     } else {
         matchWordsOnTrie(
@@ -580,10 +606,12 @@ bool PinyinDictionaryPrivate::matchWordsForOnePath(
             [&foundOneWord](std::string_view encodedPinyin,
                             std::string_view hanzi, float cost,
                             bool isCorrection,
-                            PinyinTypoCorrectionType typoType) {
+                            PinyinTypoCorrectionType typoType, size_t typoCount,
+                            size_t typoCostFactor,
+                            PinyinTypoCorrectionType typoSecondType) {
                 WordNode word(hanzi, InvalidWordIndex);
-                foundOneWord(encodedPinyin, word, cost, isCorrection,
-                             typoType);
+                foundOneWord(encodedPinyin, word, cost, isCorrection, typoType,
+                             typoCount, typoCostFactor, typoSecondType);
             });
     }
 

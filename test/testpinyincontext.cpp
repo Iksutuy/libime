@@ -63,7 +63,9 @@ bool hasTypoCorrectionType(const SentenceResult &candidate,
                            PinyinTypoCorrectionType type) {
     return std::ranges::any_of(
         candidate.sentence(), [type](const LatticeNode *node) {
-            return node->as<PinyinLatticeNode>().typoCorrectionType() == type;
+            const auto &pinyinNode = node->as<PinyinLatticeNode>();
+            return pinyinNode.typoCorrectionType() == type ||
+                   pinyinNode.typoCorrectionSecondType() == type;
         });
 }
 
@@ -73,6 +75,14 @@ size_t typoCorrectionNodeCount(const SentenceResult &candidate) {
             return node->as<PinyinLatticeNode>().typoCorrectionType() !=
                    PinyinTypoCorrectionType::None;
         }));
+}
+
+size_t typoCorrectionEditCount(const SentenceResult &candidate) {
+    size_t count = 0;
+    for (const auto *node : candidate.sentence()) {
+        count += node->as<PinyinLatticeNode>().typoCorrectionCount();
+    }
+    return count;
 }
 
 std::vector<std::pair<std::string, float>>
@@ -1228,6 +1238,243 @@ int main() {
                     << input << " must not be typo-corrected: "
                     << candidate.toString();
             }
+        }
+
+        // M2.2: DeleteLetter is a single edit enabled with TypoCorrection.
+        typoCtx.clear();
+        typoCtx.type("shang");
+        FCITX_ASSERT(!typoCtx.candidates().empty());
+        const float shangScore = typoCtx.candidates().front().score();
+        const std::string shangText = typoCtx.candidates().front().toString();
+        typoCtx.clear();
+        typoCtx.type("shabng");
+        FCITX_ASSERT(!typoCtx.candidates().empty());
+        FCITX_ASSERT(typoCtx.candidates().front().toString() == shangText)
+            << typoCtx.candidates().front().toString();
+        FCITX_ASSERT(hasTypoCorrectionType(
+            typoCtx.candidates().front(),
+            PinyinTypoCorrectionType::DeleteLetter));
+        FCITX_ASSERT(typoCorrectionEditCount(typoCtx.candidates().front()) == 1);
+        const float expectedDeleteCost =
+            PINYIN_TYPO_CORRECTION_COST_FACTOR * std::log10(0.5F);
+        FCITX_ASSERT(std::abs((shangScore -
+                               typoCtx.candidates().front().score()) -
+                              (-expectedDeleteCost)) < 0.01F)
+            << shangScore << " " << typoCtx.candidates().front().score();
+
+        // TwoEdit is off by default: nnihooma keeps at most one edit and must
+        // not reach the two-edit target.
+        typoCtx.clear();
+        typoCtx.type("nnihooma");
+        FCITX_ASSERT(!typoCtx.candidates().empty());
+        FCITX_ASSERT(!typoCtx.candidateSet().count("你好吗"));
+        for (const auto &candidate : typoCtx.candidates()) {
+            FCITX_ASSERT(typoCorrectionEditCount(candidate) <= 1)
+                << candidate.toString();
+        }
+
+        // Enable two-edit and verify the acceptance targets, costs and types.
+        ime.setFuzzyFlags(baseFlags | PinyinFuzzyFlag::TypoCorrection |
+                          PinyinFuzzyFlag::TypoCorrectionTwoEdit);
+        PinyinContext twoEditCtx(&ime);
+
+        twoEditCtx.type("nnihooma");
+        FCITX_ASSERT(!twoEditCtx.candidates().empty());
+        FCITX_ASSERT(twoEditCtx.candidates().front().toString() == "你好吗")
+            << twoEditCtx.candidates().front().toString();
+        FCITX_ASSERT(typoCorrectionEditCount(twoEditCtx.candidates().front()) ==
+                     2);
+        FCITX_ASSERT(hasTypoCorrectionType(
+            twoEditCtx.candidates().front(),
+            PinyinTypoCorrectionType::RepeatDelete));
+        FCITX_ASSERT(hasTypoCorrectionType(
+            twoEditCtx.candidates().front(),
+            PinyinTypoCorrectionType::Substitute));
+        checkCandidateSet(twoEditCtx);
+
+        twoEditCtx.clear();
+        twoEditCtx.type("nihaoma");
+        FCITX_ASSERT(!twoEditCtx.candidates().empty());
+        const float nihaomaTwoScore = twoEditCtx.candidates().front().score();
+        twoEditCtx.clear();
+        twoEditCtx.type("nnihooma");
+        FCITX_ASSERT(!twoEditCtx.candidates().empty());
+        const float twoEditScore = twoEditCtx.candidates().front().score();
+        const float expectedTwoEditCost =
+            (PINYIN_TYPO_CORRECTION_COST_FACTOR +
+             PINYIN_TYPO_SUBSTITUTE_COST_FACTOR + 2) *
+            std::log10(0.5F);
+        FCITX_ASSERT(std::abs((nihaomaTwoScore - twoEditScore) -
+                              (-expectedTwoEditCost)) < 0.01F)
+            << nihaomaTwoScore << " " << twoEditScore;
+
+        twoEditCtx.clear();
+        twoEditCtx.type("shhangnni");
+        FCITX_ASSERT(!twoEditCtx.candidates().empty());
+        FCITX_ASSERT(twoEditCtx.candidates().front().toString() == "上你")
+            << twoEditCtx.candidates().front().toString();
+        FCITX_ASSERT(typoCorrectionEditCount(twoEditCtx.candidates().front()) ==
+                     2);
+        FCITX_ASSERT(hasTypoCorrectionType(
+            twoEditCtx.candidates().front(),
+            PinyinTypoCorrectionType::RepeatDelete));
+        checkCandidateSet(twoEditCtx);
+
+        twoEditCtx.clear();
+        twoEditCtx.type("shabng");
+        FCITX_ASSERT(!twoEditCtx.candidates().empty());
+        FCITX_ASSERT(twoEditCtx.candidates().front().toString() == shangText)
+            << twoEditCtx.candidates().front().toString();
+        FCITX_ASSERT(typoCorrectionEditCount(twoEditCtx.candidates().front()) ==
+                     1);
+        FCITX_ASSERT(hasTypoCorrectionType(
+            twoEditCtx.candidates().front(),
+            PinyinTypoCorrectionType::DeleteLetter));
+
+        twoEditCtx.clear();
+        twoEditCtx.type("beijin");
+        FCITX_ASSERT(!twoEditCtx.candidates().empty());
+        FCITX_ASSERT(twoEditCtx.candidates().front().toString() == "北进")
+            << twoEditCtx.candidates().front().toString();
+        for (const auto &candidate : twoEditCtx.candidates()) {
+            FCITX_ASSERT(!hasTypoCorrection(candidate))
+                << candidate.toString();
+        }
+
+        // Never allow a third edit on one path.
+        twoEditCtx.clear();
+        twoEditCtx.type("nnihoonnima");
+        FCITX_ASSERT(!twoEditCtx.candidates().empty());
+        for (const auto &candidate : twoEditCtx.candidates()) {
+            FCITX_ASSERT(typoCorrectionEditCount(candidate) <= 2)
+                << candidate.toString();
+        }
+
+        // Two-edit INFO logs report both edit types plus edit/max counts.
+        {
+            std::ostringstream logBuffer;
+            fcitx::Log::setLogStream(logBuffer);
+            twoEditCtx.clear();
+            twoEditCtx.type("nnihooma");
+            fcitx::Log::setLogStream(std::cerr);
+            const auto logs = logBuffer.str();
+            FCITX_ASSERT(logs.find("Pinyin typo correction parsed") !=
+                         std::string::npos)
+                << logs;
+            FCITX_ASSERT(logs.find("deleteLetter=0") != std::string::npos)
+                << logs;
+            FCITX_ASSERT(logs.find("maxEdits=2") != std::string::npos)
+                << logs;
+            FCITX_ASSERT(logs.find("Pinyin typo correction candidates=") !=
+                         std::string::npos)
+                << logs;
+            FCITX_ASSERT(logs.find("editCount=") != std::string::npos)
+                << logs;
+            FCITX_ASSERT(logs.find("repeatDelete=1") != std::string::npos)
+                << logs;
+            FCITX_ASSERT(logs.find("substitute=1") != std::string::npos)
+                << logs;
+        }
+
+        // Per-input typo candidate cap: 100 single-syllable words corrected
+        // from the same typo edge must be trimmed to 64.
+        {
+            PinyinIME capIme(
+                std::make_unique<PinyinDictionary>(),
+                std::make_unique<UserLanguageModel>(LIBIME_BINARY_DIR
+                                                    "/data/sc.lm"));
+            capIme.dict()->load(PinyinDictionary::SystemDict,
+                                LIBIME_BINARY_DIR "/data/sc.dict",
+                                PinyinDictFormat::Binary);
+            for (int i = 0; i < 200; ++i) {
+                capIme.dict()->addWord(PinyinDictionary::UserDict, "shang",
+                                       "候" + std::to_string(i), 0.0F);
+            }
+            capIme.setNBest(0);
+            capIme.setWordCandidateLimit(15);
+            capIme.setPartialLongWordLimit(4);
+            capIme.setScoreFilter(1.0F);
+            capIme.setFuzzyFlags(baseFlags | PinyinFuzzyFlag::TypoCorrection);
+            PinyinContext capCtx(&capIme);
+            capCtx.type("shabng");
+            size_t typoCandidates = 0;
+            for (const auto &candidate : capCtx.candidates()) {
+                if (hasTypoCorrection(candidate)) {
+                    ++typoCandidates;
+                }
+            }
+            FCITX_ASSERT(typoCandidates == 62) << typoCandidates;
+            checkCandidateSet(capCtx);
+            capCtx.setCursor(3);
+            size_t cursorTypoCandidates = 0;
+            for (const auto &candidate : capCtx.candidatesToCursor()) {
+                if (hasTypoCorrection(candidate)) {
+                    ++cursorTypoCandidates;
+                }
+            }
+            FCITX_ASSERT(cursorTypoCandidates <= 64)
+                << cursorTypoCandidates;
+            checkCandidatesToCursorSet(capCtx);
+        }
+
+        // M2.1 memory features must stay off and disabled by default.
+        FCITX_ASSERT(!ime.selectionMemory().enabled());
+        FCITX_ASSERT(!ime.typoAliasMemory().enabled());
+
+        // Freeze the Android-equivalent default (TwoEdit=false) Top-1
+        // outputs on the libime side as well: PartialFinal is off and the
+        // QWERTY correction profile plus the same word limits are enabled.
+        {
+            PinyinIME defaultIme(
+                std::make_unique<PinyinDictionary>(),
+                std::make_unique<UserLanguageModel>(LIBIME_BINARY_DIR
+                                                    "/data/sc.lm"));
+            defaultIme.dict()->load(PinyinDictionary::SystemDict,
+                                    LIBIME_BINARY_DIR "/data/sc.dict",
+                                    PinyinDictFormat::Binary);
+            defaultIme.setNBest(2);
+            defaultIme.setWordCandidateLimit(15);
+            defaultIme.setPartialLongWordLimit(4);
+            defaultIme.setScoreFilter(1.0F);
+            defaultIme.setCorrectionProfile(
+                std::make_shared<PinyinCorrectionProfile>(
+                    BuiltinPinyinCorrectionProfile::Qwerty));
+            defaultIme.setFuzzyFlags(
+                PinyinFuzzyFlags{PinyinFuzzyFlag::CommonTypo,
+                                 PinyinFuzzyFlag::AdvancedTypo,
+                                 PinyinFuzzyFlag::Letter,
+                                 PinyinFuzzyFlag::Inner,
+                                 PinyinFuzzyFlag::InnerShort,
+                                 PinyinFuzzyFlag::VE_UE,
+                                 PinyinFuzzyFlag::TypoCorrection,
+                                 PinyinFuzzyFlag::Correction});
+            PinyinContext defaultCtx(&defaultIme);
+            const std::vector<std::pair<std::string, std::string>>
+                defaultTop = {
+                    {"nnihooma", "你活泼吗"},
+                    {"shhangnni", "上您"},
+                    {"shabng", "上"},
+                };
+            for (const auto &[input, expected] : defaultTop) {
+                defaultCtx.clear();
+                defaultCtx.type(input);
+                FCITX_ASSERT(!defaultCtx.candidates().empty()) << input;
+                FCITX_ASSERT(defaultCtx.candidates().front().toString() ==
+                             expected)
+                    << input << " got "
+                    << defaultCtx.candidates().front().toString();
+            }
+            defaultCtx.clear();
+            defaultCtx.type("nnihooma");
+            for (const auto &candidate : defaultCtx.candidates()) {
+                FCITX_ASSERT(typoCorrectionEditCount(candidate) <= 1)
+                    << candidate.toString();
+            }
+            defaultCtx.clear();
+            defaultCtx.type("beijin");
+            FCITX_ASSERT(!defaultCtx.candidates().empty());
+            FCITX_ASSERT(defaultCtx.candidates().front().toString() == "北进")
+                << defaultCtx.candidates().front().toString();
         }
 
         ime.setFuzzyFlags(baseFlags);

@@ -14,6 +14,8 @@ constexpr int PINYIN_CORRECTION_FUZZY_FACTOR = 10;
 constexpr int PINYIN_TYPO_CORRECTION_COST_FACTOR = 5;
 // Non-neighbor single letter substitution is less certain, so it costs more.
 constexpr int PINYIN_TYPO_SUBSTITUTE_COST_FACTOR = 8;
+// Extra cost factor added for the second edit on one path.
+constexpr int PINYIN_TYPO_SECOND_EDIT_EXTRA_COST_FACTOR = 2;
 } // namespace libime
 
 #endif // _FCITX_LIBIME_PINYIN_CONSTANTS_H_

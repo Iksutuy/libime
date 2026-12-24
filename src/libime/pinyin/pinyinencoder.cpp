@@ -83,6 +83,9 @@ operator<<(fcitx::LogMessageBuilder &log, PinyinTypoCorrectionType type) {
     case PinyinTypoCorrectionType::Substitute:
         log << "substitute";
         break;
+    case PinyinTypoCorrectionType::DeleteLetter:
+        log << "delete-letter";
+        break;
     }
     return log;
 }
@@ -94,7 +97,8 @@ bool isTypoCorrection(PinyinFuzzyFlags flags) {
         PinyinFuzzyFlag::TypoCorrectionInsert,
         PinyinFuzzyFlag::TypoCorrectionSwap,
         PinyinFuzzyFlag::TypoCorrectionReplace,
-        PinyinFuzzyFlag::TypoCorrectionSubstitute});
+        PinyinFuzzyFlag::TypoCorrectionSubstitute,
+        PinyinFuzzyFlag::TypoCorrectionDeleteLetter});
 }
 
 PinyinTypoCorrectionType typoCorrectionType(PinyinFuzzyFlags flags) {
@@ -112,6 +116,9 @@ PinyinTypoCorrectionType typoCorrectionType(PinyinFuzzyFlags flags) {
     }
     if (flags.test(PinyinFuzzyFlag::TypoCorrectionSubstitute)) {
         return PinyinTypoCorrectionType::Substitute;
+    }
+    if (flags.test(PinyinFuzzyFlag::TypoCorrectionDeleteLetter)) {
+        return PinyinTypoCorrectionType::DeleteLetter;
     }
     return PinyinTypoCorrectionType::None;
 }
@@ -133,6 +140,9 @@ PinyinFuzzyFlags typoCorrectionFlags(PinyinTypoCorrectionType type) {
     case PinyinTypoCorrectionType::Substitute:
         return PinyinFuzzyFlags{PinyinFuzzyFlag::TypoCorrection,
                                 PinyinFuzzyFlag::TypoCorrectionSubstitute};
+    case PinyinTypoCorrectionType::DeleteLetter:
+        return PinyinFuzzyFlags{PinyinFuzzyFlag::TypoCorrection,
+                                PinyinFuzzyFlag::TypoCorrectionDeleteLetter};
     case PinyinTypoCorrectionType::None:
         break;
     }
@@ -331,7 +341,9 @@ PinyinFuzzyFlags withoutTypoCorrectionFlags(PinyinFuzzyFlags flags) {
         .unset(PinyinFuzzyFlag::TypoCorrectionInsert)
         .unset(PinyinFuzzyFlag::TypoCorrectionSwap)
         .unset(PinyinFuzzyFlag::TypoCorrectionReplace)
-        .unset(PinyinFuzzyFlag::TypoCorrectionSubstitute);
+        .unset(PinyinFuzzyFlag::TypoCorrectionSubstitute)
+        .unset(PinyinFuzzyFlag::TypoCorrectionDeleteLetter)
+        .unset(PinyinFuzzyFlag::TypoCorrectionTwoEdit);
 }
 
 
@@ -396,6 +408,91 @@ bool isExactlyParseable(std::string_view text, PinyinFuzzyFlags flags,
         }
     }
     return reachable[text.size()];
+}
+
+// Check whether the text is a sequence of complete pinyin syllables, with at
+// most one leading or trailing initial allowed (e.g. nhao = n + hao and
+// womend = wo + men + d). Unlike isExactlyParseable this rejects arbitrary
+// runs of single initials such as s+h+a+b+n+g, so an actually-missing letter
+// in shabng can still be corrected by DeleteLetter.
+bool isCompletePinyinSequence(std::string_view text, PinyinFuzzyFlags flags,
+                              const PinyinMap &map) {
+    auto completeText = [flags, &map](std::string_view part) {
+        if (part.empty()) {
+            return true;
+        }
+        std::vector<bool> reachable(part.size() + 1, false);
+        reachable[0] = true;
+        for (size_t i = 0; i < part.size(); ++i) {
+            if (!reachable[i]) {
+                continue;
+            }
+            if (part[i] == '\'') {
+                size_t j = i;
+                while (j < part.size() && part[j] == '\'') {
+                    ++j;
+                }
+                reachable[j] = true;
+                continue;
+            }
+            if (fcitx::charutils::isupper(part[i])) {
+                reachable[i + 1] = true;
+                continue;
+            }
+            if (!fcitx::charutils::islower(part[i])) {
+                continue;
+            }
+            for (size_t len = 1;
+                 len <= maxPinyinLength && i + len <= part.size(); ++len) {
+                auto raw = part.substr(i, len);
+                if (!fcitx::charutils::islower(raw.back())) {
+                    break;
+                }
+                if (isCompletePinyinEntry(raw, flags, map)) {
+                    reachable[i + len] = true;
+                }
+            }
+        }
+        return static_cast<bool>(reachable[part.size()]);
+    };
+    if (completeText(text)) {
+        return true;
+    }
+    auto initialPrefixLength = [&text, flags, &map](size_t len) {
+        if (len >= text.size()) {
+            return false;
+        }
+        auto raw = text.substr(0, len);
+        return std::ranges::all_of(raw, [](char c) {
+                   return fcitx::charutils::islower(c);
+               }) &&
+               isAcceptedPinyinInput(raw, flags, map) &&
+               !isCompletePinyinEntry(raw, flags, map);
+    };
+    for (size_t len = 1; len <= 2; ++len) {
+        if (initialPrefixLength(len) &&
+            completeText(text.substr(len))) {
+            return true;
+        }
+    }
+    auto initialSuffixLength = [&text, flags, &map](size_t len) {
+        if (len >= text.size()) {
+            return false;
+        }
+        auto raw = text.substr(text.size() - len, len);
+        return std::ranges::all_of(raw, [](char c) {
+                   return fcitx::charutils::islower(c);
+               }) &&
+               isAcceptedPinyinInput(raw, flags, map) &&
+               !isCompletePinyinEntry(raw, flags, map);
+    };
+    for (size_t len = 1; len <= 2; ++len) {
+        if (initialSuffixLength(len) &&
+            completeText(text.substr(0, text.size() - len))) {
+            return true;
+        }
+    }
+    return false;
 }
 
 std::vector<TypoCorrectionCandidate>
@@ -465,6 +562,32 @@ generateTypoCorrections(std::string_view raw, PinyinFuzzyFlags flags,
                          PinyinTypoCorrectionType::RepeatDelete);
             }
             start = end;
+        }
+    }
+
+    // Delete one interior letter to remove an extra/incorrect letter
+    // (e.g. shabng -> shang). A fragment that is already a complete syllable
+    // sequence is skipped so legitimate input such as nihao/bani stays
+    // untouched, and repeated letters are left to RepeatDelete. Never delete
+    // the first or last letter, because those are usually part of an
+    // adjacent syllable boundary.
+    if (raw.size() >= 4 && !isCompletePinyinSequence(raw, baseFlags, map)) {
+        for (size_t i = 1; i + 1 < raw.size(); ++i) {
+            if (raw[i] == raw[i - 1] || raw[i] == raw[i + 1]) {
+                continue;
+            }
+            size_t len = 0;
+            for (size_t j = 0; j < raw.size(); ++j) {
+                if (j == i) {
+                    continue;
+                }
+                buf[len++] = raw[j];
+            }
+            tryFixed(std::string_view(buf, len),
+                     PinyinTypoCorrectionType::DeleteLetter);
+            if (result.size() >= maxTypoCorrectionCandidates) {
+                break;
+            }
         }
     }
 
@@ -553,6 +676,84 @@ generateTypoCorrections(std::string_view raw, PinyinFuzzyFlags flags,
     return result;
 }
 
+// Reachability check for the remainder: can the whole text be segmented into
+// plain pinyin syllables or initials with at most `budget` additional
+// edit-level typo corrections? It does not know how many edits were already
+// used before this fragment; callers pass the remaining budget. Budget 0 is
+// equivalent to the strict exact parser.
+bool isBoundedParseable(std::string_view text, PinyinFuzzyFlags baseFlags,
+                        PinyinFuzzyFlags typoFlags, const PinyinMap &map,
+                        size_t budget) {
+    if (text.empty()) {
+        return true;
+    }
+    if (budget == 0) {
+        return isExactlyParseable(text, baseFlags, map);
+    }
+    const size_t n = text.size();
+    std::vector<std::vector<bool>> reachable(
+        budget + 1, std::vector<bool>(n + 1, false));
+    reachable[0][0] = true;
+    const bool allowTypo =
+        typoFlags.test(PinyinFuzzyFlag::TypoCorrection);
+    for (size_t used = 0; used <= budget; ++used) {
+        for (size_t i = 0; i < n; ++i) {
+            if (!reachable[used][i]) {
+                continue;
+            }
+            if (text[i] == '\'') {
+                size_t j = i;
+                while (j < n && text[j] == '\'') {
+                    ++j;
+                }
+                reachable[used][j] = true;
+                continue;
+            }
+            if (fcitx::charutils::isupper(text[i])) {
+                reachable[used][i + 1] = true;
+                continue;
+            }
+            if (!fcitx::charutils::islower(text[i])) {
+                continue;
+            }
+            for (size_t len = 1;
+                 len <= maxPinyinLength && i + len <= n; ++len) {
+                auto raw = text.substr(i, len);
+                if (!fcitx::charutils::islower(raw.back())) {
+                    break;
+                }
+                if (isAcceptedPinyinInput(raw, baseFlags, map)) {
+                    reachable[used][i + len] = true;
+                }
+            }
+            if (!allowTypo || used >= budget) {
+                continue;
+            }
+            for (size_t len = 2;
+                 len <= maxTypoCorrectionRawLength && i + len <= n; ++len) {
+                auto raw = text.substr(i, len);
+                if (!std::ranges::all_of(raw, [](char c) {
+                        return fcitx::charutils::islower(c);
+                    })) {
+                    break;
+                }
+                if (isAcceptedPinyinInput(raw, baseFlags, map)) {
+                    continue;
+                }
+                if (!generateTypoCorrections(raw, typoFlags, map).empty()) {
+                    reachable[used + 1][i + len] = true;
+                }
+            }
+        }
+    }
+    for (size_t used = 0; used <= budget; ++used) {
+        if (reachable[used][n]) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::string PinyinSyllable::toString() const {
     return PinyinEncoder::initialToString(initial_) +
            PinyinEncoder::finalToString(final_);
@@ -588,15 +789,39 @@ PinyinEncoder::parseUserPinyin(std::string userPinyin,
     const bool typoCorrectionEnabled =
         flags.test(PinyinFuzzyFlag::TypoCorrection) &&
         pinyin.size() <= maxTypoCorrectionInputLength;
-    auto addExactNext = [&result, &exactCovered](size_t from, size_t to) {
+    const size_t maxTypoEdits =
+        flags.test(PinyinFuzzyFlag::TypoCorrectionTwoEdit) ? 2 : 1;
+    // Optimistic lower bound of edits needed to reach each position. It is
+    // used only to bound the remaining edit budget for new typo edges, not as
+    // an exact per-path edit count; dictionary and context still enforce the
+    // exact per-path budget.
+    const size_t unreachableEdits = maxTypoEdits + 1;
+    std::vector<size_t> editsAt(pinyin.size() + 1, unreachableEdits);
+    editsAt[0] = 0;
+    auto addExactNext = [&](size_t from, size_t to) {
         result.addNext(from, to);
-        for (size_t i = from + 1; i < to; ++i) {
-            exactCovered[i] = true;
+        // In single-edit mode keep the original conservative protection.
+        // With two edits enabled, only positions inside a plain (strict)
+        // syllable are protected: fuzzy-only edges such as "nnih" must not
+        // block a second edit that starts at an interior boundary.
+        const auto segment =
+            std::string_view(pinyin.data() + from, to - from);
+        const auto strictFlags = pinyinStrictTypoBaseFlags(flags);
+        const bool twoEdit =
+            flags.test(PinyinFuzzyFlag::TypoCorrectionTwoEdit);
+        if (!twoEdit ||
+            isAcceptedPinyinInput(segment, strictFlags, pinyinMap)) {
+            for (size_t i = from + 1; i < to; ++i) {
+                exactCovered[i] = true;
+            }
+        }
+        if (to < editsAt.size() && editsAt[from] < editsAt[to]) {
+            editsAt[to] = editsAt[from];
         }
     };
     const auto typoStart = std::chrono::steady_clock::now();
     size_t typoEdgeCount = 0;
-    std::array<size_t, 6> typoTypeCounts{};
+    std::array<size_t, 7> typoTypeCounts{};
     std::priority_queue<size_t, std::vector<size_t>, std::greater<>> q;
     q.push(0);
     while (!q.empty()) {
@@ -606,6 +831,9 @@ PinyinEncoder::parseUserPinyin(std::string userPinyin,
             q.pop();
         } while (!q.empty() && q.top() == top);
         if (top >= pinyin.size()) {
+            continue;
+        }
+        if (editsAt[top] > maxTypoEdits) {
             continue;
         }
         auto iter = std::next(pinyin.begin(), top);
@@ -742,6 +970,7 @@ PinyinEncoder::parseUserPinyin(std::string userPinyin,
             (top < exactCovered.size() && exactCovered[top])) {
             continue;
         }
+        const size_t editsAtTop = editsAt[top];
         const size_t maxLen =
             std::min(maxTypoCorrectionRawLength, pinyin.size() - top);
         for (size_t len = 2; len <= maxLen; ++len) {
@@ -759,10 +988,18 @@ PinyinEncoder::parseUserPinyin(std::string userPinyin,
                 // the input can still connect to it.
                 if (isCompletePinyinEntry(raw, baseFlags, pinyinMap)) {
                     result.addNext(top, top + len);
+                    if (editsAt[top] < editsAt[top + len]) {
+                        editsAt[top + len] = editsAt[top];
+                    }
                     if (top + len < pinyin.size()) {
                         q.push(top + len);
                     }
                 }
+                continue;
+            }
+            if (editsAtTop >= maxTypoEdits) {
+                // The rescue branch above does not add an edit; only a new
+                // typo edge consumes the remaining edit budget.
                 continue;
             }
             auto corrections =
@@ -771,10 +1008,11 @@ PinyinEncoder::parseUserPinyin(std::string userPinyin,
                 continue;
             }
             const size_t typoTo = top + len;
-            if (!isExactlyParseable(
+            if (!isBoundedParseable(
                     std::string_view(pinyin.data() + typoTo,
                                      pinyin.size() - typoTo),
-                    baseFlags, pinyinMap)) {
+                    baseFlags, flags, pinyinMap,
+                    maxTypoEdits - editsAtTop - 1)) {
                 continue;
             }
             // A trailing repeated letter in the middle of the input may be
@@ -801,6 +1039,9 @@ PinyinEncoder::parseUserPinyin(std::string userPinyin,
             }
             result.addNext(top, typoTo);
             if (typoTo < pinyin.size()) {
+                if (editsAtTop + 1 < editsAt[typoTo]) {
+                    editsAt[typoTo] = editsAtTop + 1;
+                }
                 q.push(typoTo);
             }
             ++typoEdgeCount;
@@ -834,6 +1075,8 @@ PinyinEncoder::parseUserPinyin(std::string userPinyin,
                          << " adjacentSwap=" << typoTypeCounts[3]
                          << " neighborReplace=" << typoTypeCounts[4]
                          << " substitute=" << typoTypeCounts[5]
+                         << " deleteLetter=" << typoTypeCounts[6]
+                         << " maxEdits=" << maxTypoEdits
                          << " elapsedUs=" << elapsedUs;
         }
     }
@@ -1281,9 +1524,11 @@ stringToSyllablesImpl(std::string_view pinyinView, const PinyinMap &map,
                 if (!flags.test(item.flags())) {
                     continue;
                 }
-                auto fuzzyValue = adjuster(
-                    item.flags() |
-                    typoCorrectionFlags(correction.type));
+                auto typoFlags = typoCorrectionFlags(correction.type);
+                if (flags.test(PinyinFuzzyFlag::TypoCorrectionTwoEdit)) {
+                    typoFlags |= PinyinFuzzyFlag::TypoCorrectionTwoEdit;
+                }
+                auto fuzzyValue = adjuster(item.flags() | typoFlags);
                 auto iter = std::find_if(
                     result.begin(), result.end(),
                     [&item](const auto &p) {

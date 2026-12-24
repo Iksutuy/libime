@@ -257,17 +257,57 @@ bool hasCorrection(const SentenceResult &candidate) {
         });
 }
 
-bool hasMultipleTypoCorrections(const SentenceResult &candidate) {
-    size_t count = 0;
+constexpr size_t maxTypoCorrectionCandidatesPerInput = 64;
+
+size_t maxTypoCorrections(PinyinFuzzyFlags flags) {
+    return flags.test(PinyinFuzzyFlag::TypoCorrectionTwoEdit) ? 2 : 1;
+}
+
+bool hasTypoCorrection(const SentenceResult &candidate) {
+    return std::ranges::any_of(
+        candidate.sentence(), [](const LatticeNode *node) {
+            const auto &pinyinNode = node->as<PinyinLatticeNode>();
+            return pinyinNode.typoCorrectionType() !=
+                       PinyinTypoCorrectionType::None ||
+                   pinyinNode.typoCorrectionCount() > 0;
+        });
+}
+
+struct TypoCorrectionStats {
+    size_t edits = 0;
+    size_t nodes = 0;
+};
+
+TypoCorrectionStats typoCorrectionStats(const SentenceResult &candidate) {
+    TypoCorrectionStats stats;
     for (const auto *node : candidate.sentence()) {
-        if (node->as<PinyinLatticeNode>().typoCorrectionType() !=
-            PinyinTypoCorrectionType::None) {
-            if (++count > 1) {
-                return true;
-            }
+        const auto &pinyinNode = node->as<PinyinLatticeNode>();
+        const size_t nodeEdits =
+            pinyinNode.typoCorrectionCount() != 0
+                ? pinyinNode.typoCorrectionCount()
+                : (pinyinNode.typoCorrectionType() !=
+                           PinyinTypoCorrectionType::None
+                       ? 1
+                       : 0);
+        if (nodeEdits == 0) {
+            continue;
         }
+        ++stats.nodes;
+        stats.edits += nodeEdits;
     }
-    return false;
+    return stats;
+}
+
+// The dictionary applies the second-edit surcharge per matched word path.
+// When two edits fall on different word nodes in one sentence, apply the
+// missing surcharge once so the total edit cost stays consistent.
+void applyCrossNodeTypoEditSurcharge(SentenceResult &candidate) {
+    const auto stats = typoCorrectionStats(candidate);
+    if (stats.nodes > 1) {
+        candidate.adjustScore(
+            static_cast<float>(stats.nodes - 1) *
+            PINYIN_TYPO_SECOND_EDIT_EXTRA_COST_FACTOR * std::log10(0.5F));
+    }
 }
 
 } // namespace
@@ -344,6 +384,11 @@ public:
         auto insertCandidate = [this, &duplicateByPinyin,
                                 &preBoosted](SentenceResult candidate,
                                              bool alreadyBoosted) {
+            if (!alreadyBoosted) {
+                // Candidates copied from candidates_ already carry the
+                // cross-node edit surcharge applied in update().
+                applyCrossNodeTypoEditSurcharge(candidate);
+            }
             auto byPinyin = candidateDedupByPinyin(candidate);
             auto byPinyinIter = duplicateByPinyin.find(byPinyin);
             if (byPinyinIter != duplicateByPinyin.end()) {
@@ -400,6 +445,8 @@ public:
                            CandidateDedupBySelectRangeHash>
             duplicateByRange;
         size_t write = 0;
+        size_t cursorTypoCandidates = 0;
+        const size_t beforeWrite = candidatesToCursor_.size();
         for (size_t i = 0; i < candidatesToCursor_.size(); ++i) {
             auto &candidate = candidatesToCursor_[i];
             const bool duplicate =
@@ -407,6 +454,11 @@ public:
                      .insert(candidateDedupBySelectRange(candidate))
                      .second;
             if (duplicate && hasCorrection(candidate)) {
+                continue;
+            }
+            if (hasTypoCorrection(candidate) &&
+                ++cursorTypoCandidates >
+                    maxTypoCorrectionCandidatesPerInput) {
                 continue;
             }
             if (write != i) {
@@ -417,6 +469,14 @@ public:
         }
         candidatesToCursor_.resize(write);
         preBoosted.resize(write);
+        if (candidatesToCursor_.size() != beforeWrite) {
+            // Keep the cursor candidate set in sync after range-dedup and the
+            // per-input typo candidate cap removed entries.
+            candidatesToCursorSet_.clear();
+            for (const auto &candidate : candidatesToCursor_) {
+                candidatesToCursorSet_.insert(candidate.toString());
+            }
+        }
 
         // Apply the same memory boost to the lattice best sentence and
         // partial sentences. Do not re-sort across tiers here: the insertion
@@ -997,16 +1057,20 @@ void PinyinContext::update() {
                 }
             }
         }
-        // Enforce the single-edit budget across the whole sentence, since
-        // each matched word starts its own path and may carry one edit.
+        // Enforce the edit budget across the whole sentence, since each
+        // matched word starts its own path and may carry edits.
+        const size_t maxTypoEdits = maxTypoCorrections(d->ime_->fuzzyFlags());
         {
             const size_t total = d->candidates_.size();
             size_t newBeginSize = 0;
             size_t write = 0;
             for (size_t i = 0; i < total; ++i) {
-                if (hasMultipleTypoCorrections(d->candidates_[i])) {
+                auto &candidate = d->candidates_[i];
+                const auto typoStats = typoCorrectionStats(candidate);
+                if (typoStats.edits > maxTypoEdits) {
                     continue;
                 }
+                applyCrossNodeTypoEditSurcharge(candidate);
                 if (i != write) {
                     d->candidates_[write] = std::move(d->candidates_[i]);
                 }
@@ -1017,9 +1081,9 @@ void PinyinContext::update() {
             }
             if (write != total) {
                 FCITX_DEBUG()
-                    << "Pinyin typo correction skipped multi-edit candidates: "
-                       "removed="
-                    << (total - write);
+                    << "Pinyin typo correction skipped over-budget "
+                       "candidates: removed="
+                    << (total - write) << " maxEdits=" << maxTypoEdits;
                 d->candidates_.resize(write);
                 beginSize = newBeginSize;
             }
@@ -1100,6 +1164,40 @@ void PinyinContext::update() {
                       std::greater<>());
         }
         {
+            // Hard cap on typo-corrected candidates per input. Keep the best
+            // ones after sorting, and trim before candidateSet_ is rebuilt.
+            size_t index = 0;
+            size_t typoCandidates = 0;
+            size_t removedBeforeBegin = 0;
+            const size_t before = d->candidates_.size();
+            std::erase_if(
+                d->candidates_,
+                [&index, &typoCandidates, &removedBeforeBegin, beginSize](
+                    const SentenceResult &candidate) {
+                    const bool beforeBeginSize = index++ < beginSize;
+                    if (!hasTypoCorrection(candidate)) {
+                        return false;
+                    }
+                    if (++typoCandidates >
+                        maxTypoCorrectionCandidatesPerInput) {
+                        if (beforeBeginSize) {
+                            ++removedBeforeBegin;
+                        }
+                        return true;
+                    }
+                    return false;
+                });
+            if (removedBeforeBegin > 0) {
+                beginSize -= removedBeforeBegin;
+            }
+            if (typoCandidates > maxTypoCorrectionCandidatesPerInput) {
+                FCITX_DEBUG()
+                    << "Pinyin typo correction candidate cap applied: removed="
+                    << (before - d->candidates_.size())
+                    << " limit=" << maxTypoCorrectionCandidatesPerInput;
+            }
+        }
+        {
             size_t index = 0;
             size_t count = 0;
             const auto limit = d->ime_->wordCandidateLimit();
@@ -1150,19 +1248,34 @@ void PinyinContext::update() {
         }
 
         if (d->ime_->fuzzyFlags().test(PinyinFuzzyFlag::TypoCorrection)) {
-            std::array<size_t, 6> typeCounts{};
+            std::array<size_t, 7> typeCounts{};
             size_t typoCandidateCount = 0;
             size_t typoNodeCount = 0;
+            size_t typoEditCount = 0;
             float bestTypoScore = -std::numeric_limits<float>::max();
             for (const auto &candidate : d->candidates_) {
                 bool hasTypo = false;
                 for (const auto *node : candidate.sentence()) {
-                    const auto type =
-                        node->as<PinyinLatticeNode>().typoCorrectionType();
+                    const auto &pinyinNode =
+                        node->as<PinyinLatticeNode>();
+                    const auto type = pinyinNode.typoCorrectionType();
                     if (type != PinyinTypoCorrectionType::None) {
                         hasTypo = true;
                         ++typoNodeCount;
                         ++typeCounts[static_cast<size_t>(type)];
+                        const size_t nodeEdits =
+                            pinyinNode.typoCorrectionCount() != 0
+                                ? pinyinNode.typoCorrectionCount()
+                                : 1;
+                        typoEditCount += nodeEdits;
+                        if (nodeEdits > 1) {
+                            const auto secondType =
+                                pinyinNode.typoCorrectionSecondType();
+                            if (secondType !=
+                                PinyinTypoCorrectionType::None) {
+                                ++typeCounts[static_cast<size_t>(secondType)];
+                            }
+                        }
                     }
                 }
                 if (hasTypo) {
@@ -1184,6 +1297,9 @@ void PinyinContext::update() {
                     << " adjacentSwap=" << typeCounts[3]
                     << " neighborReplace=" << typeCounts[4]
                     << " substitute=" << typeCounts[5]
+                    << " deleteLetter=" << typeCounts[6]
+                    << " editCount=" << typoEditCount
+                    << " maxEdits=" << maxTypoEdits
                     << " bestScore=" << bestTypoScore
                     << " editCost="
                     << (PINYIN_TYPO_CORRECTION_COST_FACTOR *

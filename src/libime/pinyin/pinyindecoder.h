@@ -6,6 +6,7 @@
 #ifndef _FCITX_LIBIME_PINYIN_PINYINDECODER_H_
 #define _FCITX_LIBIME_PINYIN_PINYINDECODER_H_
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -30,6 +31,9 @@ public:
     const std::string &encodedPinyin() const;
     bool isCorrection() const;
     PinyinTypoCorrectionType typoCorrectionType() const;
+    PinyinTypoCorrectionType typoCorrectionSecondType() const;
+    size_t typoCorrectionCount() const;
+    size_t typoCorrectionCostFactor() const;
     bool anyCorrectionOnPath() const;
 
 private:

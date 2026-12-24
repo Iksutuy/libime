@@ -6,8 +6,10 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <iostream>
 #include <iterator>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <fcitx-utils/log.h>
 #include "libime/core/historybigram.h"
@@ -106,6 +108,51 @@ void testHistory(PinyinIME &ime) {
     FCITX_ASSERT(kuaiIndexNew == kuaiIndex);
 }
 
+void testTypoFlagSanitization(PinyinIME &ime) {
+    using F = PinyinFuzzyFlag;
+    const PinyinFuzzyFlags typoMarkers{
+        F::TypoCorrectionDelete, F::TypoCorrectionInsert,
+        F::TypoCorrectionSwap, F::TypoCorrectionReplace,
+        F::TypoCorrectionSubstitute, F::TypoCorrectionDeleteLetter};
+
+    // TwoEdit stays as an option while TypoCorrection is enabled.
+    ime.setFuzzyFlags(PinyinFuzzyFlags{F::TypoCorrection,
+                                       F::TypoCorrectionTwoEdit});
+    FCITX_ASSERT(ime.fuzzyFlags().test(F::TypoCorrection));
+    FCITX_ASSERT(ime.fuzzyFlags().test(F::TypoCorrectionTwoEdit));
+
+    // Disabling TypoCorrection must clear every marker and TwoEdit.
+    std::ostringstream logBuffer;
+    fcitx::Log::setLogStream(logBuffer);
+    ime.setFuzzyFlags(PinyinFuzzyFlags{
+        F::TypoCorrectionTwoEdit, F::TypoCorrectionDelete,
+        F::TypoCorrectionInsert, F::TypoCorrectionSwap,
+        F::TypoCorrectionReplace, F::TypoCorrectionSubstitute,
+        F::TypoCorrectionDeleteLetter});
+    fcitx::Log::setLogStream(std::cerr);
+    FCITX_ASSERT(!ime.fuzzyFlags().test(F::TypoCorrection));
+    FCITX_ASSERT(!ime.fuzzyFlags().test(F::TypoCorrectionTwoEdit));
+    FCITX_ASSERT(!ime.fuzzyFlags().testAny(typoMarkers));
+    FCITX_ASSERT(logBuffer.str().find("Pinyin typo correction disabled") !=
+                 std::string::npos)
+        << logBuffer.str();
+    FCITX_ASSERT(logBuffer.str().find("twoEdit=disabled") !=
+                 std::string::npos)
+        << logBuffer.str();
+
+    // Enabling TypoCorrection with TwoEdit is logged as such.
+    std::ostringstream enabledLog;
+    fcitx::Log::setLogStream(enabledLog);
+    ime.setFuzzyFlags(PinyinFuzzyFlags{F::TypoCorrection,
+                                       F::TypoCorrectionTwoEdit});
+    fcitx::Log::setLogStream(std::cerr);
+    FCITX_ASSERT(ime.fuzzyFlags().test(F::TypoCorrection));
+    FCITX_ASSERT(ime.fuzzyFlags().test(F::TypoCorrectionTwoEdit));
+    FCITX_ASSERT(enabledLog.str().find("twoEdit=enabled") !=
+                 std::string::npos)
+        << enabledLog.str();
+}
+
 } // namespace
 
 int main() {
@@ -126,6 +173,7 @@ int main() {
     testPinyin(ime);
     testShuangpin(ime);
     testHistory(ime);
+    testTypoFlagSanitization(ime);
 
     return 0;
 }

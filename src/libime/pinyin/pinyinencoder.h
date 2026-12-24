@@ -74,7 +74,8 @@ enum class PinyinFuzzyFlag {
      * swapping two adjacent letters or replacing a letter with a neighbor
      * key on a QWERTY keyboard.
      *
-     * At most one such edit is applied per input path.
+     * By default at most one such edit is applied per input path.
+     * TypoCorrectionTwoEdit raises the per-path limit to two.
      */
     TypoCorrection = 1 << 22,
     /**
@@ -87,6 +88,18 @@ enum class PinyinFuzzyFlag {
     TypoCorrectionSwap = 1 << 25,
     TypoCorrectionReplace = 1 << 26,
     TypoCorrectionSubstitute = 1 << 27,
+    /**
+     * Marker for a single edit that deletes one interior letter of an
+     * otherwise invalid fragment (e.g. shabng -> shang). Enabled together
+     * with TypoCorrection; users only need to toggle TypoCorrection.
+     */
+    TypoCorrectionDeleteLetter = 1 << 28,
+    /**
+     * Option bit allowing up to two edit-level corrections on one path.
+     * It is not a typo marker and is not reported by isTypoCorrection().
+     * Defaults to off.
+     */
+    TypoCorrectionTwoEdit = 1 << 29,
 };
 
 using PinyinFuzzyFlags = fcitx::Flags<PinyinFuzzyFlag>;
@@ -101,6 +114,7 @@ enum class PinyinTypoCorrectionType {
     AdjacentSwap,
     NeighborReplace,
     Substitute,
+    DeleteLetter,
 };
 
 LIBIMEPINYIN_EXPORT fcitx::LogMessageBuilder &
@@ -143,6 +157,8 @@ inline PinyinFuzzyFlags pinyinStrictTypoBaseFlags(PinyinFuzzyFlags flags) {
         .unset(PinyinFuzzyFlag::TypoCorrectionSwap)
         .unset(PinyinFuzzyFlag::TypoCorrectionReplace)
         .unset(PinyinFuzzyFlag::TypoCorrectionSubstitute)
+        .unset(PinyinFuzzyFlag::TypoCorrectionDeleteLetter)
+        .unset(PinyinFuzzyFlag::TypoCorrectionTwoEdit)
         .unset(PinyinFuzzyFlag::AdvancedTypo)
         .unset(PinyinFuzzyFlag::Correction)
         .unset(PinyinFuzzyFlag::CommonTypo)
