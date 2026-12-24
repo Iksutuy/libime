@@ -124,6 +124,17 @@ public:
     /// Add the selected part to history if selected() == true.
     void learn();
 
+    /**
+     * Record selection / typo alias memory for the selected part without
+     * updating user history or the user dictionary.
+     *
+     * No-op unless selected() == true and the corresponding memory is enabled.
+     * Tools such as the benchmark harness use this to isolate memory learning.
+     *
+     * @since 1.1.19
+     */
+    void learnMemory();
+
     /// Return the position of last pinyin. E.g. 你h|ao, return the offset
     /// before h.
     int pinyinBeforeCursor() const;

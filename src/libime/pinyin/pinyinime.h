@@ -14,6 +14,8 @@
 #include <libime/pinyin/libimepinyin_export.h>
 #include <libime/pinyin/pinyincorrectionprofile.h>
 #include <libime/pinyin/pinyinencoder.h>
+#include <libime/pinyin/userselectionmemory.h>
+#include <libime/pinyin/usertypoaliasmemory.h>
 
 namespace libime {
 
@@ -76,6 +78,28 @@ public:
     const PinyinDecoder *decoder() const;
     UserLanguageModel *model();
     const UserLanguageModel *model() const;
+
+    /**
+     * \brief Selection memory shared by contexts of this IME.
+     *
+     * Disabled by default. The owner (e.g. Fcitx addon) is responsible for
+     * loading/saving the file, toggling enable state and clearing it.
+     *
+     * Since 1.1.19
+     */
+    UserSelectionMemory &selectionMemory();
+    const UserSelectionMemory &selectionMemory() const;
+
+    /**
+     * \brief Typo alias memory shared by contexts of this IME.
+     *
+     * Disabled by default. The owner (e.g. Fcitx addon) is responsible for
+     * loading/saving the file, toggling enable state and clearing it.
+     *
+     * Since 1.1.19
+     */
+    UserTypoAliasMemory &typoAliasMemory();
+    const UserTypoAliasMemory &typoAliasMemory() const;
 
     FCITX_DECLARE_SIGNAL(PinyinIME, optionChanged, void());
 

@@ -75,6 +75,623 @@ size_t typoCorrectionNodeCount(const SentenceResult &candidate) {
         }));
 }
 
+std::vector<std::pair<std::string, float>>
+snapshotCandidates(PinyinContext &context) {
+    std::vector<std::pair<std::string, float>> result;
+    for (const auto &candidate : context.candidatesToCursor()) {
+        result.emplace_back(candidate.toString(), candidate.score());
+    }
+    return result;
+}
+
+// Candidate order past the head can depend on tie-breaking between equal
+// scores, so compare the head exactly and the rest as a multiset.
+void assertSameCandidates(
+    const std::vector<std::pair<std::string, float>> &lhs,
+    const std::vector<std::pair<std::string, float>> &rhs) {
+    FCITX_ASSERT(lhs.size() == rhs.size()) << lhs.size() << " vs " << rhs.size();
+    const size_t head = std::min<size_t>(10, lhs.size());
+    for (size_t i = 0; i < head; ++i) {
+        FCITX_ASSERT(lhs[i].first == rhs[i].first) << "index " << i;
+        FCITX_ASSERT(lhs[i].second == rhs[i].second) << "index " << i;
+    }
+    auto sortedLhs = lhs;
+    auto sortedRhs = rhs;
+    const auto cmp = [](const auto &a, const auto &b) {
+        return a.first != b.first ? a.first < b.first : a.second < b.second;
+    };
+    std::sort(sortedLhs.begin(), sortedLhs.end(), cmp);
+    std::sort(sortedRhs.begin(), sortedRhs.end(), cmp);
+    for (size_t i = 0; i < sortedLhs.size(); ++i) {
+        FCITX_ASSERT(sortedLhs[i].first == sortedRhs[i].first) << i;
+        FCITX_ASSERT(sortedLhs[i].second == sortedRhs[i].second) << i;
+    }
+}
+
+size_t candidateIndexToCursor(PinyinContext &context, std::string_view text) {
+    const auto &candidates = context.candidatesToCursor();
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        if (candidates[i].toString() == text) {
+            return i;
+        }
+    }
+    FCITX_ASSERT(false) << "missing candidate " << text;
+    return 0;
+}
+
+std::pair<size_t, float>
+findSnapshot(const std::vector<std::pair<std::string, float>> &snapshot,
+             std::string_view text) {
+    for (size_t i = 0; i < snapshot.size(); ++i) {
+        if (snapshot[i].first == text) {
+            return {i, snapshot[i].second};
+        }
+    }
+    FCITX_ASSERT(false) << "missing snapshot candidate " << text;
+    return {0, 0.0F};
+}
+
+void selectAndLearn(PinyinIME *ime, const std::string &input,
+                    const std::string &word) {
+    PinyinContext context(ime);
+    context.type(input);
+    const auto index = candidateIndexToCursor(context, word);
+    context.selectCandidatesToCursor(index);
+    FCITX_ASSERT(context.selected()) << input << " " << word;
+    context.learn();
+}
+
+void testPinyinMemory() {
+    PinyinFuzzyFlags baseFlags{
+        PinyinFuzzyFlag::CommonTypo, PinyinFuzzyFlag::AdvancedTypo,
+        PinyinFuzzyFlag::Letter,    PinyinFuzzyFlag::Inner,
+        PinyinFuzzyFlag::InnerShort, PinyinFuzzyFlag::PartialFinal,
+        PinyinFuzzyFlag::VE_UE,     PinyinFuzzyFlag::TypoCorrection,
+        PinyinFuzzyFlag::Correction};
+
+    auto makeIme = [&]() {
+        auto ime = std::make_unique<PinyinIME>(
+            std::make_unique<PinyinDictionary>(),
+            std::make_unique<UserLanguageModel>(LIBIME_BINARY_DIR
+                                                "/data/sc.lm"));
+        ime->dict()->load(PinyinDictionary::SystemDict,
+                          LIBIME_BINARY_DIR "/data/sc.dict",
+                          PinyinDictFormat::Binary);
+        ime->setFuzzyFlags(baseFlags);
+        ime->setCorrectionProfile(std::make_shared<PinyinCorrectionProfile>(
+            BuiltinPinyinCorrectionProfile::Qwerty));
+        ime->setNBest(2);
+        ime->setWordCandidateLimit(15);
+        ime->setPartialLongWordLimit(4);
+        ime->setScoreFilter(1.0F);
+        return ime;
+    };
+
+    // Both memories default to disabled.
+    auto disabled = makeIme();
+    FCITX_ASSERT(!disabled->selectionMemory().enabled());
+    FCITX_ASSERT(!disabled->typoAliasMemory().enabled());
+
+    // Default disabled: even populated memory must neither record from learn()
+    // nor boost existing candidates.
+    disabled->selectionMemory().record("开法", "kai'fa");
+    disabled->selectionMemory().record("开法", "kai'fa");
+    disabled->typoAliasMemory().record("aishangnni", "爱上你", "ai'shang'ni");
+    disabled->typoAliasMemory().record("aishangnni", "爱上你", "ai'shang'ni");
+    {
+        auto baseline = makeIme();
+        PinyinContext baseCtx(baseline.get());
+        baseCtx.type("kaifa");
+        const auto baseKaifa = snapshotCandidates(baseCtx);
+        PinyinContext disabledCtx(disabled.get());
+        disabledCtx.type("kaifa");
+        const auto disabledKaifa = snapshotCandidates(disabledCtx);
+        FCITX_ASSERT(disabledKaifa.size() == baseKaifa.size());
+        assertSameCandidates(disabledKaifa, baseKaifa);
+        PinyinContext baseAliasCtx(baseline.get());
+        baseAliasCtx.type("aishangnni");
+        const auto baseAlias = snapshotCandidates(baseAliasCtx);
+        PinyinContext disabledAliasCtx(disabled.get());
+        disabledAliasCtx.type("aishangnni");
+        const auto disabledAlias = snapshotCandidates(disabledAliasCtx);
+        FCITX_ASSERT(disabledAlias.size() == baseAlias.size());
+        assertSameCandidates(disabledAlias, baseAlias);
+    }
+    {
+        auto fresh = makeIme();
+        selectAndLearn(fresh.get(), "kaifa", "开法");
+        selectAndLearn(fresh.get(), "kaifa", "开法");
+        selectAndLearn(fresh.get(), "aishangnni", "爱上你");
+        selectAndLearn(fresh.get(), "aishangnni", "爱上你");
+        FCITX_ASSERT(fresh->selectionMemory().empty());
+        FCITX_ASSERT(fresh->typoAliasMemory().empty());
+    }
+
+    // Selection memory: direct count threshold, rank boost inside the word
+    // tier, no candidate added/removed, and sentence/Top-1 stay consistent.
+    {
+        auto direct = makeIme();
+        direct->selectionMemory().setEnabled(true);
+        PinyinContext baseCtx(direct.get());
+        baseCtx.type("kaifa");
+        const auto baseline = snapshotCandidates(baseCtx);
+        const auto baseEntry = findSnapshot(baseline, "开法");
+        FCITX_ASSERT(baseEntry.first == 2) << baseEntry.first;
+
+        direct->selectionMemory().record("开法", "kai'fa");
+        {
+            PinyinContext ctx(direct.get());
+            ctx.type("kaifa");
+            const auto once = snapshotCandidates(ctx);
+            const auto entry = findSnapshot(once, "开法");
+            FCITX_ASSERT(entry.first == baseEntry.first) << entry.first;
+            FCITX_ASSERT(std::fabs(entry.second - baseEntry.second) < 1e-4F)
+                << entry.second;
+        }
+        direct->selectionMemory().record("开法", "kai'fa");
+        const auto *entry = direct->selectionMemory().find("开法", "kai'fa");
+        FCITX_ASSERT(entry);
+        FCITX_ASSERT(entry->count == 2) << entry->count;
+        {
+            PinyinContext ctx(direct.get());
+            ctx.type("kaifa");
+            const auto boosted = snapshotCandidates(ctx);
+            std::unordered_set<std::string> before, after;
+            for (const auto &[name, score] : baseline) {
+                (void)score;
+                before.insert(name);
+            }
+            for (const auto &[name, score] : boosted) {
+                (void)score;
+                after.insert(name);
+            }
+            FCITX_ASSERT(before == after);
+            const auto boostedEntry = findSnapshot(boosted, "开法");
+            FCITX_ASSERT(boostedEntry.first == baseEntry.first - 1)
+                << boostedEntry.first;
+            FCITX_ASSERT(std::fabs(boostedEntry.second -
+                                   (baseEntry.second + 0.5F)) < 1e-3F)
+                << boostedEntry.second;
+            FCITX_ASSERT(ctx.sentence() ==
+                         ctx.candidatesToCursor().front().toString());
+        }
+    }
+
+    // Selection memory can move a boosted n-best sentence to Top-1 and keeps
+    // sentence()/candidatesToCursor() Top-1 in sync.
+    {
+        auto direct = makeIme();
+        direct->selectionMemory().setEnabled(true);
+        PinyinContext baseCtx(direct.get());
+        baseCtx.type("aishangnni");
+        const auto baseline = snapshotCandidates(baseCtx);
+        FCITX_ASSERT(baseline[0].first == "爱上你");
+        FCITX_ASSERT(baseline[1].first == "爱上你你");
+        for (int i = 0; i < 4; ++i) {
+            direct->selectionMemory().record("爱上你你", "ai'shang'ni'ni");
+        }
+        PinyinContext ctx(direct.get());
+        ctx.type("aishangnni");
+        const auto boosted = snapshotCandidates(ctx);
+        std::unordered_set<std::string> before, after;
+        for (const auto &[name, score] : baseline) {
+            (void)score;
+            before.insert(name);
+        }
+        for (const auto &[name, score] : boosted) {
+            (void)score;
+            after.insert(name);
+        }
+        FCITX_ASSERT(before == after);
+        FCITX_ASSERT(boosted[0].first == "爱上你你") << boosted[0].first;
+        FCITX_ASSERT(std::fabs(boosted[0].second -
+                               (baseline[1].second + 1.0F)) < 1e-3F)
+            << boosted[0].second;
+        FCITX_ASSERT(ctx.sentence() == "爱上你你");
+        FCITX_ASSERT(ctx.candidatesToCursor().front().toString() == "爱上你你");
+    }
+
+    // Mid-cursor candidates get the same score boost, but must keep the
+    // original insertion order: a boosted word must not jump over a complete
+    // sentence/tier, and sentence()/candidatesToCursor()/selection must agree.
+    {
+        auto direct = makeIme();
+        direct->selectionMemory().setEnabled(true);
+        PinyinContext baseCtx(direct.get());
+        baseCtx.type("kaifa");
+        baseCtx.setCursor(2);
+        const auto baseline = snapshotCandidates(baseCtx);
+        const auto baseEntry = findSnapshot(baseline, "咖");
+        auto fullCtx = PinyinContext(direct.get());
+        fullCtx.type("kaifa");
+        const auto fullSentence = fullCtx.sentence();
+        direct->selectionMemory().record("咖", "ka");
+        direct->selectionMemory().record("咖", "ka");
+        PinyinContext ctx(direct.get());
+        ctx.type("kaifa");
+        ctx.setCursor(2);
+        const auto boosted = snapshotCandidates(ctx);
+        FCITX_ASSERT(boosted.size() == baseline.size());
+        std::unordered_set<std::string> baseNames, boostedNames;
+        for (const auto &[name, score] : baseline) {
+            (void)score;
+            baseNames.insert(name);
+        }
+        for (const auto &[name, score] : boosted) {
+            (void)score;
+            boostedNames.insert(name);
+        }
+        FCITX_ASSERT(baseNames == boostedNames);
+        FCITX_ASSERT(boosted.front().first == baseline.front().first);
+        FCITX_ASSERT(boosted.front().second == baseline.front().second);
+        const auto boostedEntry = findSnapshot(boosted, "咖");
+        FCITX_ASSERT(boostedEntry.first <= baseEntry.first) << boostedEntry.first;
+        FCITX_ASSERT(std::fabs(boostedEntry.second -
+                               (baseEntry.second + 0.5F)) < 1e-3F)
+            << boostedEntry.second;
+        FCITX_ASSERT(ctx.sentence() == fullSentence);
+        const auto prefix = ctx.candidatesToCursor().front().toString();
+        FCITX_ASSERT(prefix == baseline.front().first);
+        ctx.selectCandidatesToCursor(0);
+        FCITX_ASSERT(!ctx.selected());
+        FCITX_ASSERT(ctx.selectedSentence() == prefix);
+        FCITX_ASSERT(ctx.sentence().starts_with(prefix));
+    }
+
+    // A real mid-cursor case where a later word has a higher score than the
+    // best-to-cursor sentence. Memory boost must not reorder across tiers and
+    // selecting the top prefix must commit that exact prefix.
+    {
+        auto direct = makeIme();
+        direct->selectionMemory().setEnabled(true);
+        PinyinContext fullCtx(direct.get());
+        fullCtx.type("zuozuoye");
+        const auto fullSentence = fullCtx.sentence();
+        PinyinContext baseCtx(direct.get());
+        baseCtx.type("zuozuoye");
+        baseCtx.setCursor(4);
+        const auto baseline = snapshotCandidates(baseCtx);
+        FCITX_ASSERT(baseline.front().first == "做足") << baseline.front().first;
+        const auto baseZuo = findSnapshot(baseline, "做");
+        FCITX_ASSERT(baseZuo.first > 0);
+        FCITX_ASSERT(baseZuo.second > baseline.front().second);
+        FCITX_ASSERT(baseCtx.sentence() == fullSentence);
+        direct->selectionMemory().record("做", "zuo");
+        direct->selectionMemory().record("做", "zuo");
+        PinyinContext ctx(direct.get());
+        ctx.type("zuozuoye");
+        ctx.setCursor(4);
+        const auto boosted = snapshotCandidates(ctx);
+        FCITX_ASSERT(boosted.size() == baseline.size());
+        std::unordered_set<std::string> baseNames, boostedNames;
+        for (const auto &[name, score] : baseline) {
+            (void)score;
+            baseNames.insert(name);
+        }
+        for (const auto &[name, score] : boosted) {
+            (void)score;
+            boostedNames.insert(name);
+        }
+        FCITX_ASSERT(baseNames == boostedNames);
+        FCITX_ASSERT(boosted.front().first == "做足") << boosted.front().first;
+        FCITX_ASSERT(boosted.front().second == baseline.front().second);
+        const auto boostedZuo = findSnapshot(boosted, "做");
+        FCITX_ASSERT(boostedZuo.first >= 1);
+        FCITX_ASSERT(boostedZuo.first <= baseZuo.first);
+        FCITX_ASSERT(std::fabs(boostedZuo.second -
+                               (baseZuo.second + 0.5F)) < 1e-3F)
+            << boostedZuo.second;
+        // A single-layer sort would have promoted 做 above 做足 here.
+        FCITX_ASSERT(boostedZuo.second > boosted.front().second);
+        FCITX_ASSERT(ctx.sentence() == fullSentence);
+        const auto prefix = ctx.candidatesToCursor().front().toString();
+        FCITX_ASSERT(prefix == "做足") << prefix;
+        ctx.selectCandidatesToCursor(0);
+        FCITX_ASSERT(!ctx.selected());
+        FCITX_ASSERT(ctx.selectedSentence() == prefix);
+        FCITX_ASSERT(ctx.sentence().starts_with(prefix));
+        ctx.select(0);
+        FCITX_ASSERT(ctx.selected());
+        FCITX_ASSERT(ctx.sentence() == ctx.selectedSentence());
+        FCITX_ASSERT(ctx.sentence().starts_with(prefix));
+    }
+
+    // Hot-disabling memory after update() must keep the cursor path consistent
+    // with candidates_: single-word candidates already boosted in update()
+    // retain that score instead of being stripped.
+    {
+        auto ime = makeIme();
+        ime->selectionMemory().setEnabled(true);
+        ime->selectionMemory().record("咖", "ka");
+        ime->selectionMemory().record("咖", "ka");
+        PinyinContext ctx(ime.get());
+        ctx.type("kaifa");
+        ctx.setCursor(2);
+        const auto enabledSnap = snapshotCandidates(ctx);
+        const auto enabledEntry = findSnapshot(enabledSnap, "咖");
+        float fullKaScore = 0.0F;
+        bool foundFullKa = false;
+        for (size_t i = 0; i < ctx.candidates().size(); ++i) {
+            if (ctx.candidates()[i].toString() == "咖" &&
+                ctx.candidateFullPinyin(i) == "ka") {
+                fullKaScore = ctx.candidates()[i].score();
+                foundFullKa = true;
+                break;
+            }
+        }
+        FCITX_ASSERT(foundFullKa);
+        FCITX_ASSERT(std::fabs(enabledEntry.second - fullKaScore) < 1e-4F)
+            << enabledEntry.second << " vs " << fullKaScore;
+
+        ime->selectionMemory().setEnabled(false);
+        ctx.setCursor(1);
+        ctx.setCursor(2);
+        const auto disabledSnap = snapshotCandidates(ctx);
+        const auto disabledEntry = findSnapshot(disabledSnap, "咖");
+        FCITX_ASSERT(std::fabs(disabledEntry.second - fullKaScore) < 1e-4F)
+            << disabledEntry.second << " vs " << fullKaScore;
+    }
+
+    // learnMemory() records memory without touching history/UserDict; learn()
+    // still learns history.
+    {
+        auto ime = makeIme();
+        ime->selectionMemory().setEnabled(true);
+        ime->typoAliasMemory().setEnabled(true);
+        FCITX_ASSERT(ime->model()->history().isUnknown("开法"));
+        PinyinContext ctx(ime.get());
+        ctx.type("kaifa");
+        const auto index = candidateIndexToCursor(ctx, "开法");
+        ctx.selectCandidatesToCursor(index);
+        FCITX_ASSERT(ctx.selected());
+        ctx.learnMemory();
+        FCITX_ASSERT(ime->model()->history().isUnknown("开法"));
+        const auto *entry = ime->selectionMemory().find("开法", "kai'fa");
+        FCITX_ASSERT(entry);
+        FCITX_ASSERT(entry->count == 1) << entry->count;
+        ctx.learn();
+        FCITX_ASSERT(!ime->model()->history().isUnknown("开法"));
+        entry = ime->selectionMemory().find("开法", "kai'fa");
+        FCITX_ASSERT(entry);
+        FCITX_ASSERT(entry->count == 2) << entry->count;
+    }
+
+    // completePinyin must validate the encoded syllables, not only even length.
+    {
+        auto ime = makeIme();
+        ime->selectionMemory().setEnabled(true);
+        {
+            PinyinContext bad(ime.get());
+            bad.type("kaifa");
+            bad.selectCustom(2, "开", std::string_view("\x01\x02", 2));
+            bad.select(0);
+            FCITX_ASSERT(bad.selected());
+            bad.learnMemory();
+            FCITX_ASSERT(ime->selectionMemory().empty());
+        }
+        {
+            const auto kai = PinyinEncoder::encodeFullPinyin("kai");
+            PinyinContext good(ime.get());
+            good.type("kaifa");
+            good.selectCustom(3, "开",
+                              std::string_view(kai.data(), kai.size()));
+            good.select(0);
+            FCITX_ASSERT(good.selected());
+            good.learnMemory();
+            FCITX_ASSERT(!ime->selectionMemory().empty());
+        }
+    }
+
+    // wordCandidateLimit and dedup must still hold when memory boosts a word.
+    {
+        auto ime = makeIme();
+        ime->setWordCandidateLimit(2);
+        ime->selectionMemory().setEnabled(true);
+        PinyinContext baseCtx(ime.get());
+        baseCtx.type("kaifa");
+        const auto baseline = snapshotCandidates(baseCtx);
+        ime->selectionMemory().record("开法", "kai'fa");
+        ime->selectionMemory().record("开法", "kai'fa");
+        PinyinContext ctx(ime.get());
+        ctx.type("kaifa");
+        const auto boosted = snapshotCandidates(ctx);
+        FCITX_ASSERT(boosted.size() == baseline.size());
+        std::unordered_set<std::string> baseNames, boostedNames;
+        for (const auto &[name, score] : baseline) {
+            (void)score;
+            baseNames.insert(name);
+        }
+        for (const auto &[name, score] : boosted) {
+            (void)score;
+            boostedNames.insert(name);
+        }
+        FCITX_ASSERT(baseNames == boostedNames);
+        std::vector<std::string> baseSorted, boostedSorted;
+        for (const auto &[name, score] : baseline) {
+            (void)score;
+            baseSorted.push_back(name);
+        }
+        for (const auto &[name, score] : boosted) {
+            (void)score;
+            boostedSorted.push_back(name);
+        }
+        std::sort(baseSorted.begin(), baseSorted.end());
+        std::sort(boostedSorted.begin(), boostedSorted.end());
+        FCITX_ASSERT(baseSorted == boostedSorted);
+        std::unordered_set<std::string> dedupKeys;
+        for (size_t i = 0; i < ctx.candidates().size(); ++i) {
+            const auto key = ctx.candidates()[i].toString() + "\t" +
+                             ctx.candidateFullPinyin(i);
+            FCITX_ASSERT(dedupKeys.insert(key).second) << key;
+        }
+        const auto baseEntry = findSnapshot(baseline, "开法");
+        const auto boostedEntry = findSnapshot(boosted, "开法");
+        FCITX_ASSERT(std::fabs(boostedEntry.second -
+                               (baseEntry.second + 0.5F)) < 1e-3F)
+            << boostedEntry.second;
+    }
+
+    // learn() records selection memory for complete-pinyin selections.
+    {
+        auto control = makeIme();
+        auto learned = makeIme();
+        learned->selectionMemory().setEnabled(true);
+        for (int i = 0; i < 2; ++i) {
+            selectAndLearn(control.get(), "kaifa", "开法");
+            selectAndLearn(learned.get(), "kaifa", "开法");
+        }
+        FCITX_ASSERT(learned->selectionMemory().size() == 1);
+        const auto *entry =
+            learned->selectionMemory().find("开法", "kai'fa");
+        FCITX_ASSERT(entry);
+        FCITX_ASSERT(entry->count == 2) << entry->count;
+        FCITX_ASSERT(learned->typoAliasMemory().empty());
+
+        PinyinContext controlCtx(control.get());
+        controlCtx.type("kaifa");
+        const auto controlSnapshot = snapshotCandidates(controlCtx);
+        PinyinContext learnedCtx(learned.get());
+        learnedCtx.type("kaifa");
+        const auto learnedSnapshot = snapshotCandidates(learnedCtx);
+        FCITX_ASSERT(controlSnapshot.size() == learnedSnapshot.size());
+        const auto controlEntry = findSnapshot(controlSnapshot, "开法");
+        const auto learnedEntry = findSnapshot(learnedSnapshot, "开法");
+        FCITX_ASSERT(learnedEntry.first <= controlEntry.first);
+        FCITX_ASSERT(std::fabs(learnedEntry.second -
+                               (controlEntry.second + 0.5F)) < 1e-3F)
+            << learnedEntry.second << " vs " << controlEntry.second;
+    }
+
+    // Typo alias memory: direct threshold/target match and no add/remove.
+    {
+        auto direct = makeIme();
+        direct->typoAliasMemory().setEnabled(true);
+        PinyinContext baseCtx(direct.get());
+        baseCtx.type("aishangnni");
+        const auto baseline = snapshotCandidates(baseCtx);
+        const auto baseEntry = findSnapshot(baseline, "爱上你");
+        FCITX_ASSERT(hasTypoCorrection(baseCtx.candidates()[baseEntry.first]));
+
+        direct->typoAliasMemory().record("aishangnni", "爱上你", "ai'shang'ni");
+        {
+            PinyinContext ctx(direct.get());
+            ctx.type("aishangnni");
+            const auto once = snapshotCandidates(ctx);
+            const auto entry = findSnapshot(once, "爱上你");
+            FCITX_ASSERT(entry.first == baseEntry.first) << entry.first;
+            FCITX_ASSERT(std::fabs(entry.second - baseEntry.second) < 1e-4F)
+                << entry.second;
+        }
+        direct->typoAliasMemory().record("aishangnni", "爱上你", "ai'shang'ni");
+        const auto *entry = direct->typoAliasMemory().find("aishangnni");
+        FCITX_ASSERT(entry);
+        FCITX_ASSERT(entry->count == 2) << entry->count;
+        {
+            PinyinContext ctx(direct.get());
+            ctx.type("aishangnni");
+            const auto boosted = snapshotCandidates(ctx);
+            std::unordered_set<std::string> before, after;
+            for (const auto &[name, score] : baseline) {
+                (void)score;
+                before.insert(name);
+            }
+            for (const auto &[name, score] : boosted) {
+                (void)score;
+                after.insert(name);
+            }
+            FCITX_ASSERT(before == after);
+            const auto boostedEntry = findSnapshot(boosted, "爱上你");
+            FCITX_ASSERT(std::fabs(boostedEntry.second -
+                                   (baseEntry.second + 0.5F)) < 1e-3F)
+                << boostedEntry.second;
+            const auto otherEntry = findSnapshot(boosted, "爱上你你");
+            const auto baseOther = findSnapshot(baseline, "爱上你你");
+            FCITX_ASSERT(std::fabs(otherEntry.second - baseOther.second) < 1e-4F)
+                << otherEntry.second;
+            FCITX_ASSERT(ctx.sentence() ==
+                         ctx.candidatesToCursor().front().toString());
+        }
+    }
+
+    // learn() records typo alias only for illegal raw input with a typo
+    // candidate; legal inputs stay out of the alias file.
+    {
+        auto control = makeIme();
+        auto learned = makeIme();
+        learned->typoAliasMemory().setEnabled(true);
+        for (int i = 0; i < 2; ++i) {
+            selectAndLearn(control.get(), "aishangnni", "爱上你");
+            selectAndLearn(learned.get(), "aishangnni", "爱上你");
+        }
+        FCITX_ASSERT(learned->typoAliasMemory().size() == 1);
+        const auto *entry = learned->typoAliasMemory().find("aishangnni");
+        FCITX_ASSERT(entry);
+        FCITX_ASSERT(entry->word == "爱上你") << entry->word;
+        FCITX_ASSERT(entry->pinyin == "ai'shang'ni") << entry->pinyin;
+        FCITX_ASSERT(entry->count == 2) << entry->count;
+        FCITX_ASSERT(learned->selectionMemory().empty());
+
+        {
+            PinyinContext controlCtx(control.get());
+            controlCtx.type("aishangnni");
+            const auto controlSnapshot = snapshotCandidates(controlCtx);
+            PinyinContext learnedCtx(learned.get());
+            learnedCtx.type("aishangnni");
+            const auto learnedSnapshot = snapshotCandidates(learnedCtx);
+            FCITX_ASSERT(controlSnapshot.size() == learnedSnapshot.size());
+            const auto controlEntry = findSnapshot(controlSnapshot, "爱上你");
+            const auto learnedEntry = findSnapshot(learnedSnapshot, "爱上你");
+            FCITX_ASSERT(learnedEntry.first <= controlEntry.first);
+            FCITX_ASSERT(std::fabs(learnedEntry.second -
+                                   (controlEntry.second + 0.5F)) < 1e-3F)
+                << learnedEntry.second << " vs " << controlEntry.second;
+        }
+
+        selectAndLearn(learned.get(), "beijin", "北进");
+        selectAndLearn(learned.get(), "xian", "先");
+        selectAndLearn(learned.get(), "xi'an", "西安");
+        FCITX_ASSERT(learned->typoAliasMemory().size() == 1);
+    }
+
+    // Clearing memory restores the original ranking.
+    {
+        auto direct = makeIme();
+        direct->selectionMemory().setEnabled(true);
+        direct->typoAliasMemory().setEnabled(true);
+        PinyinContext baseCtx(direct.get());
+        baseCtx.type("aishangnni");
+        const auto baseline = snapshotCandidates(baseCtx);
+        for (int i = 0; i < 4; ++i) {
+            direct->selectionMemory().record("爱上你你", "ai'shang'ni'ni");
+            direct->typoAliasMemory().record("aishangnni", "爱上你",
+                                             "ai'shang'ni");
+        }
+        {
+            PinyinContext ctx(direct.get());
+            ctx.type("aishangnni");
+            const auto boosted = snapshotCandidates(ctx);
+            const auto baseSelection = findSnapshot(baseline, "爱上你你");
+            const auto boostedSelection = findSnapshot(boosted, "爱上你你");
+            FCITX_ASSERT(std::fabs(boostedSelection.second -
+                                   (baseSelection.second + 1.0F)) < 1e-3F)
+                << boostedSelection.second;
+            const auto baseAlias = findSnapshot(baseline, "爱上你");
+            const auto boostedAlias = findSnapshot(boosted, "爱上你");
+            FCITX_ASSERT(std::fabs(boostedAlias.second -
+                                   (baseAlias.second + 1.0F)) < 1e-3F)
+                << boostedAlias.second;
+        }
+        direct->selectionMemory().clear();
+        direct->typoAliasMemory().clear();
+        {
+            PinyinContext ctx(direct.get());
+            ctx.type("aishangnni");
+            const auto restored = snapshotCandidates(ctx);
+            assertSameCandidates(restored, baseline);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -622,6 +1239,8 @@ int main() {
             FCITX_ASSERT(!hasTypoCorrection(candidate));
         }
     }
+
+    testPinyinMemory();
 
     return 0;
 }

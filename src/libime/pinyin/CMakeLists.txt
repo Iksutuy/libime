@@ -11,6 +11,8 @@ set(LIBIME_PINYIN_HDRS
     shuangpindata.h
     shuangpinprofile.h
     pinyincorrectionprofile.h
+    userselectionmemory.h
+    usertypoaliasmemory.h
     ${CMAKE_CURRENT_BINARY_DIR}/libimepinyin_export.h
     )
 
@@ -25,6 +27,8 @@ set(LIBIME_PINYIN_SRCS
     shuangpinprofile.cpp
     pinyinprediction.cpp
     pinyincorrectionprofile.cpp
+    userselectionmemory.cpp
+    usertypoaliasmemory.cpp
     )
 
 ecm_setup_version(PROJECT

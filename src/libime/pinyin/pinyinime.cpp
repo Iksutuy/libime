@@ -48,6 +48,8 @@ public:
     std::unique_ptr<PinyinDictionary> dict_;
     std::unique_ptr<UserLanguageModel> model_;
     std::unique_ptr<PinyinDecoder> decoder_;
+    UserSelectionMemory selectionMemory_;
+    UserTypoAliasMemory typoAliasMemory_;
     std::shared_ptr<const ShuangpinProfile> spProfile_;
     std::shared_ptr<const PinyinCorrectionProfile> correctionProfile_;
     size_t nbest_ = 1;
@@ -110,6 +112,26 @@ UserLanguageModel *PinyinIME::model() {
 const UserLanguageModel *PinyinIME::model() const {
     FCITX_D();
     return d->model_.get();
+}
+
+UserSelectionMemory &PinyinIME::selectionMemory() {
+    FCITX_D();
+    return d->selectionMemory_;
+}
+
+const UserSelectionMemory &PinyinIME::selectionMemory() const {
+    FCITX_D();
+    return d->selectionMemory_;
+}
+
+UserTypoAliasMemory &PinyinIME::typoAliasMemory() {
+    FCITX_D();
+    return d->typoAliasMemory_;
+}
+
+const UserTypoAliasMemory &PinyinIME::typoAliasMemory() const {
+    FCITX_D();
+    return d->typoAliasMemory_;
 }
 
 size_t PinyinIME::nbest() const {

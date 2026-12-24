@@ -86,15 +86,124 @@ size_t candidateSelectTo(const SentenceResult &candidate) {
 }
 
 struct SelectedPinyin {
-    SelectedPinyin(size_t s, PinyinWordNode word, SelectedPinyinType type)
-        : offset_(s), word_(std::move(word)), type_(type) {}
+    SelectedPinyin(size_t s, PinyinWordNode word, SelectedPinyinType type,
+                   bool typo = false)
+        : offset_(s), word_(std::move(word)), type_(type), typo_(typo) {}
 
     const std::string &encodedPinyin() const { return word_.encodedPinyin(); }
 
     size_t offset_;
     PinyinWordNode word_;
     SelectedPinyinType type_;
+    bool typo_ = false;
 };
+
+// Normalize raw input for typo alias memory: lower-case ASCII letters and
+// apostrophes only. Returns empty when the input contains anything else.
+std::string normalizeAliasRaw(std::string_view input) {
+    std::string raw;
+    raw.reserve(input.size());
+    bool hasLetter = false;
+    for (char c : input) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+        if ((c >= 'a' && c <= 'z') || c == '\'') {
+            hasLetter = hasLetter || c != '\'';
+            raw.push_back(c);
+        } else {
+            return {};
+        }
+    }
+    return hasLetter ? raw : std::string{};
+}
+
+// Whether one parsed segment is a complete pinyin syllable (not an
+// initial-only abbreviation) or only separator apostrophes.
+bool isCompletePinyinSegment(std::string_view segment) {
+    if (segment.empty()) {
+        return false;
+    }
+    const bool onlySeparators =
+        std::all_of(segment.begin(), segment.end(),
+                    [](char c) { return c == '\''; });
+    if (onlySeparators) {
+        return true;
+    }
+    const auto syllables =
+        PinyinEncoder::stringToSyllables(segment, PinyinFuzzyFlag::None);
+    for (const auto &[initial, finals] : syllables) {
+        for (const auto &[final, fuzzyFlags] : finals) {
+            (void)fuzzyFlags;
+            if (initial != PinyinInitial::Invalid &&
+                final != PinyinFinal::Invalid &&
+                final != PinyinFinal::Zero) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Input is a complete sequence of full pinyin syllables (plain parse, no
+// fuzzy flags, no Letter/TypoCorrection). Legal inputs must not be recorded as
+// typo aliases.
+bool isCompletePinyinInput(std::string_view input) {
+    if (input.empty()) {
+        return false;
+    }
+    for (char c : input) {
+        if (!(c == '\'' || (c >= 'a' && c <= 'z'))) {
+            return false;
+        }
+    }
+    const auto graph = PinyinEncoder::parseUserPinyin(std::string(input),
+                                                      PinyinFuzzyFlag::None);
+    if (!graph.checkGraph()) {
+        return false;
+    }
+    std::vector<bool> reachable(graph.size() + 1, false);
+    reachable[0] = true;
+    for (size_t i = 0; i < graph.size(); ++i) {
+        if (!reachable[i]) {
+            continue;
+        }
+        const auto *node = graph.getNode(i);
+        if (!node) {
+            continue;
+        }
+        for (const auto &next : node->nexts()) {
+            if (reachable[next.index()]) {
+                continue;
+            }
+            if (isCompletePinyinSegment(graph.segment(i, next.index()))) {
+                reachable[next.index()] = true;
+            }
+        }
+    }
+    return reachable[graph.size()];
+}
+
+// Encoded pinyin is a sequence of (initial, final) byte pairs. Validate the
+// pair count, both ranges and the initial/final combination so a malformed
+// even-length value is not treated as complete pinyin.
+bool isCompleteEncodedPinyin(std::string_view encoded) {
+    if (encoded.empty() || encoded.size() % 2 != 0) {
+        return false;
+    }
+    for (size_t i = 0; i < encoded.size(); i += 2) {
+        if (!PinyinEncoder::isValidInitial(encoded[i]) ||
+            !PinyinEncoder::isValidFinal(encoded[i + 1])) {
+            return false;
+        }
+        const auto initial = static_cast<PinyinInitial>(encoded[i]);
+        const auto final = static_cast<PinyinFinal>(encoded[i + 1]);
+        if (!PinyinEncoder::isValidInitialFinal(initial, final)) {
+            return false;
+        }
+    }
+    return true;
+}
 
 struct CandidateDedupByPinyin {
     std::string text_;
@@ -227,8 +336,14 @@ public:
         std::unordered_map<CandidateDedupByPinyin, size_t,
                            CandidateDedupByPinyinHash>
             duplicateByPinyin;
-        auto insertCandidate = [this,
-                                &duplicateByPinyin](SentenceResult candidate) {
+        // Tracks candidates copied from candidates_ that may already carry the
+        // memory boost applied in update(). Such entries are not boosted again
+        // here, so a hot enable/disable of memory stays consistent with
+        // candidates_ and sentence().
+        std::vector<char> preBoosted;
+        auto insertCandidate = [this, &duplicateByPinyin,
+                                &preBoosted](SentenceResult candidate,
+                                             bool alreadyBoosted) {
             auto byPinyin = candidateDedupByPinyin(candidate);
             auto byPinyinIter = duplicateByPinyin.find(byPinyin);
             if (byPinyinIter != duplicateByPinyin.end()) {
@@ -238,11 +353,14 @@ public:
                     std::make_tuple(candidateSelectTo(oldCandidate),
                                     oldCandidate.score())) {
                     oldCandidate = std::move(candidate);
+                    preBoosted[byPinyinIter->second] =
+                        alreadyBoosted ? 1 : 0;
                 }
                 return;
             }
 
             candidatesToCursor_.push_back(std::move(candidate));
+            preBoosted.push_back(alreadyBoosted ? 1 : 0);
             duplicateByPinyin.emplace(byPinyin, candidatesToCursor_.size() - 1);
             candidatesToCursorSet_.insert(std::move(byPinyin.text_));
         };
@@ -252,7 +370,7 @@ public:
         // Poke best sentence from lattice, ignore nbest option for now.
         auto nodeRange = lattice_.nodes(&segs_.node(currentCursor - start));
         if (!nodeRange.empty()) {
-            insertCandidate(nodeRange.front().toSentenceResult());
+            insertCandidate(nodeRange.front().toSentenceResult(), false);
         }
         for (const auto &candidate : candidates_) {
             const auto &sentence = candidate.sentence();
@@ -260,7 +378,9 @@ public:
                 if (candidateSelectTo(candidate) + start > currentCursor) {
                     continue;
                 }
-                insertCandidate(candidate);
+                // Single-word candidates are copied from candidates_ and may
+                // already carry the boost applied in update().
+                insertCandidate(candidate, true);
             } else if (sentence.size() > 1) {
                 auto newSentence = sentence;
                 while (!newSentence.empty() &&
@@ -271,7 +391,7 @@ public:
                 if (!newSentence.empty()) {
                     const auto score = newSentence.back()->score();
                     SentenceResult partial(std::move(newSentence), score);
-                    insertCandidate(std::move(partial));
+                    insertCandidate(std::move(partial), false);
                 }
             }
         }
@@ -279,16 +399,93 @@ public:
         std::unordered_set<CandidateDedupBySelectRange,
                            CandidateDedupBySelectRangeHash>
             duplicateByRange;
-        std::erase_if(
-            candidatesToCursor_,
-            [&duplicateByRange](const SentenceResult &candidate) {
-                if (duplicateByRange
-                        .insert(candidateDedupBySelectRange(candidate))
-                        .second) {
-                    return false;
+        size_t write = 0;
+        for (size_t i = 0; i < candidatesToCursor_.size(); ++i) {
+            auto &candidate = candidatesToCursor_[i];
+            const bool duplicate =
+                !duplicateByRange
+                     .insert(candidateDedupBySelectRange(candidate))
+                     .second;
+            if (duplicate && hasCorrection(candidate)) {
+                continue;
+            }
+            if (write != i) {
+                candidatesToCursor_[write] = std::move(candidate);
+                preBoosted[write] = preBoosted[i];
+            }
+            ++write;
+        }
+        candidatesToCursor_.resize(write);
+        preBoosted.resize(write);
+
+        // Apply the same memory boost to the lattice best sentence and
+        // partial sentences. Do not re-sort across tiers here: the insertion
+        // order already keeps the best sentence / partial sentences ahead of
+        // word candidates, so boosting must not let a short word jump over a
+        // complete sentence. Full-input candidates are sorted in update().
+        const auto &selectionMemory = ime_->selectionMemory();
+        const auto &typoAliasMemory = ime_->typoAliasMemory();
+        const bool selectionEnabled = selectionMemory.enabled();
+        const bool aliasEnabled = typoAliasMemory.enabled();
+        if ((selectionEnabled || aliasEnabled) && !candidatesToCursor_.empty()) {
+            const auto memoryStart = std::chrono::steady_clock::now();
+            const auto now = std::chrono::system_clock::now();
+            std::string aliasRaw;
+            if (aliasEnabled && !sp_) {
+                aliasRaw = normalizeAliasRaw(q->userInput());
+            }
+            size_t memoryHits = 0;
+            size_t selectionHits = 0;
+            size_t aliasHits = 0;
+            for (size_t i = 0; i < candidatesToCursor_.size(); ++i) {
+                if (preBoosted[i]) {
+                    continue;
                 }
-                return hasCorrection(candidate);
-            });
+                auto &candidate = candidatesToCursor_[i];
+                const auto text = candidate.toString();
+                if (text.empty()) {
+                    continue;
+                }
+                const auto pinyin = q->candidateFullPinyin(candidate);
+                if (pinyin.empty()) {
+                    continue;
+                }
+                float boost = 0.0F;
+                if (selectionEnabled) {
+                    const float value =
+                        selectionMemory.boost(text, pinyin, now);
+                    if (value > 0.0F) {
+                        ++selectionHits;
+                        boost = std::max(boost, value);
+                    }
+                }
+                if (!aliasRaw.empty()) {
+                    const float value = typoAliasMemory.boost(
+                        aliasRaw, text, pinyin, now);
+                    if (value > 0.0F) {
+                        ++aliasHits;
+                        boost = std::max(boost, value);
+                    }
+                }
+                if (boost > 0.0F) {
+                    candidate.adjustScore(boost);
+                    ++memoryHits;
+                }
+            }
+            if (memoryHits > 0) {
+                const auto elapsedMs =
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - memoryStart)
+                        .count();
+                FCITX_INFO()
+                    << "Pinyin memory boost (cursor): selectionHits="
+                    << selectionHits << " typoAliasHits=" << aliasHits
+                    << " candidates=" << candidatesToCursor_.size()
+                    << " minCount=" << UserSelectionMemory::MinBoostCount
+                    << " elapsedMs=" << elapsedMs;
+            }
+        }
+
     }
 
     template <typename FillSentence>
@@ -323,8 +520,9 @@ public:
                     PinyinWordNode{
                         {p->word(), p->as<PinyinLatticeNode>().encodedPinyin()},
                         ime_->model()->index(p->word())},
-
-                    SelectedPinyinType::Normal);
+                    SelectedPinyinType::Normal,
+                    p->as<PinyinLatticeNode>().typoCorrectionType() !=
+                        PinyinTypoCorrectionType::None);
             }
         });
     }
@@ -826,8 +1024,81 @@ void PinyinContext::update() {
                 beginSize = newBeginSize;
             }
         }
-        std::sort(d->candidates_.begin() + beginSize, d->candidates_.end(),
-                  std::greater<>());
+        // Selection / typo alias memory: adjust scores of already generated
+        // candidates only. Never add or remove candidates.
+        size_t memoryHits = 0;
+        {
+            const auto &selectionMemory = d->ime_->selectionMemory();
+            const auto &typoAliasMemory = d->ime_->typoAliasMemory();
+            const bool selectionEnabled = selectionMemory.enabled();
+            const bool aliasEnabled = typoAliasMemory.enabled();
+            if ((selectionEnabled || aliasEnabled) &&
+                !d->candidates_.empty()) {
+                const auto memoryStart = std::chrono::steady_clock::now();
+                const auto now = std::chrono::system_clock::now();
+                std::string aliasRaw;
+                if (aliasEnabled && !d->sp_) {
+                    aliasRaw = normalizeAliasRaw(userInput());
+                }
+                size_t selectionHits = 0;
+                size_t aliasHits = 0;
+                for (auto &candidate : d->candidates_) {
+                    const auto text = candidate.toString();
+                    if (text.empty()) {
+                        continue;
+                    }
+                    const auto pinyin = candidateFullPinyin(candidate);
+                    if (pinyin.empty()) {
+                        continue;
+                    }
+                    float boost = 0.0F;
+                    if (selectionEnabled) {
+                        const float value =
+                            selectionMemory.boost(text, pinyin, now);
+                        if (value > 0.0F) {
+                            ++selectionHits;
+                            boost = std::max(boost, value);
+                        }
+                    }
+                    if (!aliasRaw.empty()) {
+                        const float value = typoAliasMemory.boost(
+                            aliasRaw, text, pinyin, now);
+                        if (value > 0.0F) {
+                            ++aliasHits;
+                            boost = std::max(boost, value);
+                        }
+                    }
+                    if (boost > 0.0F) {
+                        candidate.adjustScore(boost);
+                        ++memoryHits;
+                    }
+                }
+                if (memoryHits > 0) {
+                    const auto elapsedMs =
+                        std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - memoryStart)
+                            .count();
+                    FCITX_INFO()
+                        << "Pinyin memory boost: selectionHits="
+                        << selectionHits << " typoAliasHits=" << aliasHits
+                        << " candidates=" << d->candidates_.size()
+                        << " minCount=" << UserSelectionMemory::MinBoostCount
+                        << " elapsedMs=" << elapsedMs;
+                }
+            }
+        }
+        if (memoryHits > 0) {
+            // Keep the n-best full-sentence tier ahead of dictionary word
+            // candidates, but let boosted entries move inside their tier.
+            std::stable_sort(d->candidates_.begin(),
+                             d->candidates_.begin() + beginSize,
+                             std::greater<>());
+            std::stable_sort(d->candidates_.begin() + beginSize,
+                             d->candidates_.end(), std::greater<>());
+        } else {
+            std::sort(d->candidates_.begin() + beginSize, d->candidates_.end(),
+                      std::greater<>());
+        }
         {
             size_t index = 0;
             size_t count = 0;
@@ -1180,11 +1451,58 @@ PinyinContext::candidateFullPinyin(const SentenceResult &candidate) const {
     return pinyin;
 }
 
+void PinyinContext::learnMemory() {
+    FCITX_D();
+    if (!selected()) {
+        return;
+    }
+
+    // Record selection / typo alias memory. Both are opt-in; disabled memory
+    // keeps the previous behavior untouched.
+    const auto now = std::chrono::system_clock::now();
+    bool hasItem = false;
+    bool completePinyin = true;
+    bool hasTypo = false;
+    for (const auto &segment : d->selected_) {
+        for (const auto &item : segment) {
+            if (item.type_ == SelectedPinyinType::Separator) {
+                continue;
+            }
+            hasItem = true;
+            if (!isCompleteEncodedPinyin(item.encodedPinyin())) {
+                completePinyin = false;
+            }
+            hasTypo = hasTypo || item.typo_;
+        }
+    }
+    if (!hasItem || !completePinyin) {
+        return;
+    }
+    const auto text = selectedSentence();
+    const auto pinyin = selectedFullPinyin();
+    if (text.empty() || pinyin.empty()) {
+        return;
+    }
+    if (auto &selectionMemory = d->ime_->selectionMemory();
+        selectionMemory.enabled()) {
+        selectionMemory.record(text, pinyin, now);
+    }
+    if (auto &typoAliasMemory = d->ime_->typoAliasMemory();
+        typoAliasMemory.enabled() && hasTypo && !useShuangpin()) {
+        const auto raw = normalizeAliasRaw(userInput());
+        if (!raw.empty() && !isCompletePinyinInput(raw)) {
+            typoAliasMemory.record(raw, text, pinyin, now);
+        }
+    }
+}
+
 void PinyinContext::learn() {
     FCITX_D();
     if (!selected()) {
         return;
     }
+
+    learnMemory();
 
     std::vector<HistoryBigram::WordWithCode> newSentence;
     if (auto [result, encodedWordPinyin] = d->learnWord();

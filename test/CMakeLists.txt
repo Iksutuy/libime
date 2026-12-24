@@ -13,6 +13,7 @@ set(LIBIME_SINGLE_FILE_TEST
     testtrie
     testautophrasedict
     testtablerule
+    testpinyinmemory
     )
 
 if (ENABLE_DATA)
